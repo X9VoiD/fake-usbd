@@ -1,37 +1,40 @@
 # fake-usbd
 
-A configurable Linux USB device emulator written in Rust. It binds a USB Device Controller (UDC) through Linux Raw Gadget (`/dev/raw-gadget`) and exposes a WebSocket control API so a remote client over Ethernet or Wi-Fi can define descriptors, attach or detach dynamically, handle control endpoint 0 (`EP0`) requests, and exchange Interrupt and Bulk I/O.
+A configurable Linux USB device emulator written in Rust. It binds a USB Device Controller (UDC) through Linux Raw Gadget (`/dev/raw-gadget`) and exposes a WebSocket control API so a remote client can define descriptors, attach or detach dynamically, handle `EP0` control requests, and exchange Interrupt and Bulk I/O.
+
+In other words, you may emulate any USB device and control it through WebSocket, including connection/disconnection events. This project's main purpose is for fuzz testing and verification of OS-specific behaviors.
 
 ## Capabilities
 
-- Byte-exact USB emulation with structured descriptor definitions and raw byte overrides for device, configuration, interface, string, HID/class, and extra descriptors (`allow_nonstandard` mode supports fuzzing and non-standard lengths).
-- Hybrid `EP0` handling that serves configured descriptors and static or buffered control responses locally on the board, forwarding unmatched or opted-in requests over WebSocket with a configurable timeout and fallback.
-- Control (`EP0`), Interrupt (`IN`/`OUT`), and Bulk (`IN`/`OUT`) transfers, multiple configurations and alternate settings, dynamic re-enumeration, and halt, clear-halt, and wedge (a persistent halt that ignores host `CLEAR_FEATURE`) operations.
-- WebSocket protocol pairing JSON text frames for control messages and events with fixed 8-byte little-endian binary frames for raw `EP0` and endpoint payloads (`ws://`, optional bearer token authentication via `FAKE_USBD_TOKEN`, unauthenticated `Origin` rejection).
-- Single active controller ownership at a time, read-only observer queries (`list_udcs`, `get_status`), and per-profile `detach` (default) or `keep_attached` disconnect behavior.
+- Byte-exact USB emulation with structured descriptor definitions with raw byte overrides for device, configuration, interface, string, HID/class, and extra descriptors. An `allow_nonstandard` mode permits fuzzing and non-standard lengths.
+- Hybrid `EP0` handling that serves configured descriptors and static or buffered control responses locally, and forwards unmatched or opted-in requests over WebSocket with a timeout and fallback.
+- Control, Interrupt, and Bulk transfers, multiple configurations and alternate settings, dynamic re-enumeration, and endpoint halt, clear-halt, and wedge operations.
+- WebSocket protocol pairing JSON text frames for control messages and events with 8-byte little-endian binary frames for raw payloads. Supports optional bearer token auth via `FAKE_USBD_TOKEN` and rejects unauthenticated upgrades with an `Origin` header.
+- Single active controller slot with concurrent read-only observers (`list_udcs`, `get_status`) and per-profile `detach` or `keep_attached` disconnect behavior.
 
 ## Supported Hardware and Prerequisites
 
-`fake-usbd` runs on any Linux board that provides:
+Any Linux board with the following can run `fake-usbd`:
 
-- A UDC configured in peripheral or OTG device mode (exposed under `/sys/class/udc/`).
-- Linux Raw Gadget (`/dev/raw-gadget`, mainline `CONFIG_USB_RAW_GADGET` in Linux `>= 5.7`, or the matching out-of-tree `xairy/raw-gadget` module on older kernels). Kernels older than `6.18` cap single `raw_gadget` I/O transfers at `PAGE_SIZE` (`4096` bytes); see [docs/hardware-notes.md](docs/hardware-notes.md) for transfer chunking and `EP0` limits.
-- Rust `>= 1.88` when building from source (`edition = "2024"` requires Rust `>= 1.85`; `sha2 0.11.2+`, locked at `0.11.3`, requires Rust `>= 1.88`). On non-Linux hosts, the workspace compiles with a stub backend and an invariant-checking `MockBackend` for automated tests.
+- A UDC configured in peripheral or OTG device mode under `/sys/class/udc/`.
+- Linux Raw Gadget at `/dev/raw-gadget`: mainline `CONFIG_USB_RAW_GADGET` on Linux 5.7 or newer, or the matching `xairy/raw-gadget` out-of-tree module on older kernels. Pre-6.18 kernels cap single transfers at `PAGE_SIZE` (4096 bytes). See [docs/hardware-notes.md](docs/hardware-notes.md).
+- Rust 1.88 or newer to build from source. Non-Linux hosts compile with a stub backend and `MockBackend` for automated tests.
 
-**Officially supported board:** The included deployment scripts, device-tree overlay, cross-compilation Dockerfile, and setup guide target the **Orange Pi One** (Allwinner H3, `musb_hdrc`, Armbian Trixie), which is the officially supported and hardware-verified board. Other Linux SBCs with `/dev/raw-gadget` and a working UDC can run `fake-usbd` directly with adapted overlay and deployment files (pass `--skip-overlay` to [`deploy/setup-board.sh`](deploy/setup-board.sh) to skip the Allwinner H3 overlay).
+The officially supported and hardware-verified board is the **Orange Pi One** (Allwinner H3, `musb_hdrc`, Armbian Trixie). Other Linux SBCs can run `fake-usbd` with adapted overlay and deployment files. Pass `--skip-overlay` to [`deploy/setup-board.sh`](deploy/setup-board.sh) to skip the Allwinner H3 overlay.
 
 ## Repository Layout
 
 | Path | Description |
 | --- | --- |
-| [`crates/protocol`](crates/protocol) | `fake-usbd-protocol` library: USB types, descriptor compiler, profile schema, and WebSocket wire codec |
-| [`crates/daemon`](crates/daemon) | `fake-usbd` daemon and library (`raw_gadget`, `StubBackend`, `MockBackend`, router, allocator, workers, engine, WebSocket server) |
-| [`crates/cli`](crates/cli) | `fake-usbd-cli` client (`list-udcs`, `status`, `apply`, `detach`, `send-ep`, `set-buffer`, `ep-halt`, `monitor`, `shell`) |
+| [`crates/protocol`](crates/protocol) | `fake-usbd-protocol` library: USB types, descriptor compiler, profile schema, and wire codec |
+| [`crates/daemon`](crates/daemon) | `fake-usbd` daemon and library: backends, router, allocator, workers, engine, and WebSocket server |
+| [`crates/cli`](crates/cli) | `fake-usbd-cli` command-line client |
 | [`profiles/`](profiles/) | Example profiles: [`hid-keyboard.json`](profiles/hid-keyboard.json), [`hid-feature-custom.json`](profiles/hid-feature-custom.json), [`raw-minimal.json`](profiles/raw-minimal.json) |
+| [`examples/`](examples/) | Runnable Python client: [`hid_feature_client.py`](examples/hid_feature_client.py) |
 | [`deploy/`](deploy/) | [`setup-board.sh`](deploy/setup-board.sh), [`overlays/sun8i-h3-usb-peripheral.dts`](deploy/overlays/sun8i-h3-usb-peripheral.dts), [`udev/99-raw-gadget.rules`](deploy/udev/99-raw-gadget.rules), [`systemd/fake-usbd.service`](deploy/systemd/fake-usbd.service) |
-| [`docker/Dockerfile.armv7-trixie`](docker/Dockerfile.armv7-trixie) | Cross-compilation builder (`armv7-unknown-linux-gnueabihf`, `glibc 2.41`) |
-| [`tools/check_raw_gadget_abi.c`](tools/check_raw_gadget_abi.c) | Optional C ABI porting utility for verifying `<linux/usb/raw_gadget.h>` on new targets |
-| [`docs/`](docs/) | [`protocol.md`](docs/protocol.md), [`profile-schema.md`](docs/profile-schema.md), [`orange-pi-one-setup.md`](docs/orange-pi-one-setup.md), [`hardware-notes.md`](docs/hardware-notes.md) |
+| [`docker/Dockerfile.armv7-trixie`](docker/Dockerfile.armv7-trixie) | Cross-compilation image for `armv7-unknown-linux-gnueabihf` on Debian Trixie |
+| [`tools/check_raw_gadget_abi.c`](tools/check_raw_gadget_abi.c) | Optional C ABI verification utility for porting to new targets |
+| [`docs/`](docs/) | Documentation listed below |
 
 ## Quick Start
 
@@ -44,19 +47,17 @@ cargo build --workspace
 
 ### Deploy to Orange Pi One
 
-See [docs/orange-pi-one-setup.md](docs/orange-pi-one-setup.md) for wiring, cross-compilation, one-command installation via `deploy/setup-board.sh`, verification, troubleshooting, and manual setup details.
+Follow [docs/orange-pi-one-setup.md](docs/orange-pi-one-setup.md) for wiring, cross-compilation, installation with `deploy/setup-board.sh`, verification, and troubleshooting.
 
 ### Basic Usage
 
-#### Local Loopback
-
-Start the daemon on loopback (default `127.0.0.1:8080`):
+Local loopback using default address `127.0.0.1:8080`:
 
 ```sh
 fake-usbd --listen 127.0.0.1:8080
 ```
 
-Connect from the same machine with `fake-usbd-cli` (`--url` defaults to `ws://127.0.0.1:8080`):
+From the same host (`--url` defaults to `ws://127.0.0.1:8080`):
 
 ```sh
 fake-usbd-cli list-udcs
@@ -64,17 +65,16 @@ fake-usbd-cli status
 fake-usbd-cli apply profiles/hid-keyboard.json --no-attach
 ```
 
-#### Remote LAN Board
-
-On the board, bind a LAN interface and require authentication via `FAKE_USBD_TOKEN` (the installed `systemd` service reads both from `/etc/fake-usbd/env`):
+Remote board over LAN, with authentication enabled:
 
 ```sh
+# On the board (systemd reads both values from /etc/fake-usbd/env)
 export FAKE_USBD_LISTEN=0.0.0.0:8080
 export FAKE_USBD_TOKEN="<your-token>"
 fake-usbd
 ```
 
-On the workstation, export the matching `FAKE_USBD_TOKEN` (PowerShell: `$env:FAKE_USBD_TOKEN = "<your-token>"`) and pass `--url ws://<board-ip>:8080`:
+On the workstation, export the same `FAKE_USBD_TOKEN` (in PowerShell: `$env:FAKE_USBD_TOKEN = "<your-token>"`):
 
 ```sh
 export FAKE_USBD_TOKEN="<your-token>"
@@ -83,7 +83,9 @@ fake-usbd-cli --url ws://<board-ip>:8080 shell profiles/hid-keyboard.json
 fake-usbd-cli --url ws://<board-ip>:8080 apply profiles/hid-feature-custom.json --hold --auto-ack
 ```
 
-For headless multi-command scripting, apply a profile with `--keep-attached` (which overrides the profile's `disconnect_policy`) and invoke `send-ep`, `set-buffer`, or `ep-halt` after the `apply` command exits; do not run another controller command while `apply --hold` holds the single controller slot. See [docs/protocol.md](docs/protocol.md) for the interactive `shell` commands, `--json` NDJSON schemas, WebSocket wire format, binary frames, and `EP0` Action Matrix.
+For headless scripting across multiple commands, pass `--keep-attached` to `apply`. It overrides the profile's `disconnect_policy` so `send-ep`, `set-buffer`, and `ep-halt` can run after `apply` exits. Do not run other controller commands while `apply --hold` is active.
+
+See [docs/cli.md](docs/cli.md) for workflows, interactive `shell` commands, and NDJSON output.
 
 ## Daemon and CLI Reference
 
@@ -92,44 +94,48 @@ For headless multi-command scripting, apply a profile with `--keep-attached` (wh
 | Flag | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | `--listen <ADDR>` | `FAKE_USBD_LISTEN` | `127.0.0.1:8080` | WebSocket bind address |
-| `--auth-token <TOKEN>` | `FAKE_USBD_TOKEN` | none | Optional bearer token; empty string is rejected (prefer env var) |
-| `--profile <PATH>` | none | none | Startup JSON device profile loaded into `configured` state |
-| `--attach-on-start` | none | `false` | Immediately attach the startup profile (requires `--profile`) |
-| `--udc-driver <NAME>` | none | none | Default UDC driver override (profile fields take precedence) |
-| `--udc-device <NAME>` | none | none | Default UDC device override (profile fields take precedence) |
-| `--log-level <FILTER>` | `RUST_LOG` | `info` | Log level filter (`RUST_LOG` takes precedence when set) |
+| `--auth-token <TOKEN>` | `FAKE_USBD_TOKEN` | none | Optional bearer token. Empty strings are rejected. |
+| `--profile <PATH>` | none | none | Startup JSON profile loaded into `configured` state |
+| `--attach-on-start` | none | `false` | Attach the startup profile immediately. Requires `--profile`. |
+| `--udc-driver <NAME>` | none | none | Default UDC driver override. Profile fields take precedence. |
+| `--udc-device <NAME>` | none | none | Default UDC device override. Profile fields take precedence. |
+| `--log-level <FILTER>` | `RUST_LOG` | `info` | Log filter. `RUST_LOG` takes precedence when set. |
 
 ### `fake-usbd-cli` Global Flags
 
 | Flag | Env Var | Default | Notes |
 | --- | --- | --- | --- |
-| `--url <URL>` | none | `ws://127.0.0.1:8080` | WebSocket URL (`fake-usbd-cli` does not read `FAKE_USBD_URL`) |
-| `--token <TOKEN>` | `FAKE_USBD_TOKEN` | none | Optional bearer token; empty string is rejected (prefer env var) |
-| `--json` | none | `false` | Emit JSON (single object for one-shot commands, NDJSON for streams) |
+| `--url <URL>` | none | `ws://127.0.0.1:8080` | WebSocket URL. Does not read `FAKE_USBD_URL`. |
+| `--token <TOKEN>` | `FAKE_USBD_TOKEN` | none | Optional bearer token. Empty strings are rejected. |
+| `--json` | none | `false` | Emit JSON objects for one-shot commands or NDJSON for streams |
 
 ### `fake-usbd-cli` Subcommands
 
 | Subcommand | Role | Purpose |
 | --- | --- | --- |
-| `list-udcs` | observer | List available UDCs (`driver_name` and `device_name`) |
-| `status` | observer | Show current daemon state, active config, and resolved endpoints |
-| `apply <profile> [--no-attach] [--hold] [--keep-attached] [--auto-ack \| --auto-stall]` | controller | Validate, load, and optionally attach a profile (`--auto-ack`/`--auto-stall` require `--hold`; `--no-attach` conflicts with `--keep-attached`) |
+| `list-udcs` | observer | List available UDCs |
+| `status` | observer | Show daemon state, active config, and resolved endpoints |
+| `apply <profile>` | controller | Validate, load, and optionally attach a profile. Flags: `--no-attach`, `--hold`, `--keep-attached`, `--auto-ack`, `--auto-stall`. |
 | `detach` | controller | Detach the active USB gadget |
-| `send-ep <ep_addr> <hex_bytes> [--zlp]` | controller | Send raw bytes on an `IN` endpoint (`<hex_bytes>` is required; pass `""` for a zero-length packet) |
-| `set-buffer <buffer_id> <hex_bytes>` | controller | Update a named control buffer (`<hex_bytes>` is required) |
-| `ep-halt <ep_addr> [--clear \| --wedge]` | controller | Halt an active endpoint, clear halt/wedge (`--clear`), or wedge it (`--wedge`) |
+| `send-ep <ep_addr> <hex_bytes> [--zlp]` | controller | Send raw bytes on an `IN` endpoint. Pass `""` for a zero-length packet. |
+| `set-buffer <buffer_id> <hex_bytes>` | controller | Update a named control buffer |
+| `ep-halt <ep_addr> [--clear \| --wedge]` | controller | Halt an active endpoint, clear halt and wedge, or wedge it |
 | `monitor [--auto-ack \| --auto-stall]` | controller | Stream bus events and forwarded `EP0` requests |
-| `shell [profile] [--auto-ack \| --auto-stall]` | controller | Interactive REPL with optional startup profile (type `help` inside the shell, or see [docs/protocol.md](docs/protocol.md)) |
+| `shell [profile] [--auto-ack \| --auto-stall]` | controller | Interactive REPL with an optional startup profile |
+
+See [docs/cli.md](docs/cli.md) for flag conflict rules, workflow examples, and `shell` commands.
 
 ## Security Notes
 
-- Plain `ws://` is intended for loopback or trusted LANs. The daemon binds `127.0.0.1:8080` by default, logs a warning when bound to a non-loopback address without `FAKE_USBD_TOKEN`, and should sit behind a TLS-terminating reverse proxy if traffic crosses an untrusted network.
-- Supply the bearer token via `FAKE_USBD_TOKEN` (for example, in a root-owned mode-`0600` `systemd` `EnvironmentFile`) rather than `--auth-token` or `--token` so it is not exposed in `/proc/<pid>/cmdline`.
-- When authentication is disabled, HTTP upgrade requests carrying an `Origin` header are rejected with `403 Forbidden` to prevent cross-site WebSocket hijacking. See [Security, Authentication, and Origin Policy](docs/protocol.md#2-security-authentication-and-origin-policy) for pre-auth limits and token validation details.
+- Plain `ws://` is intended for loopback or trusted LANs. The daemon binds `127.0.0.1:8080` by default and logs a warning if bound to a non-loopback address without `FAKE_USBD_TOKEN`. Use a TLS-terminating reverse proxy over untrusted networks.
+- Pass tokens via `FAKE_USBD_TOKEN` in a root-owned mode 0600 file rather than CLI flags, keeping them out of `/proc/<pid>/cmdline`.
+- When authentication is disabled, upgrades carrying an `Origin` header fail with HTTP 403 Forbidden. See [Security, Authentication, and `Origin` Policy](docs/protocol.md#2-security-authentication-and-origin-policy).
 
 ## Documentation
 
+- [Orange Pi One Setup Guide](docs/orange-pi-one-setup.md)
+- [CLI Reference](docs/cli.md)
 - [Wire Protocol Specification](docs/protocol.md)
 - [Device Profile and Descriptor Schema](docs/profile-schema.md)
-- [Orange Pi One Setup Guide](docs/orange-pi-one-setup.md)
 - [Hardware, Kernel, and ABI Notes](docs/hardware-notes.md)
+- [Daemon Internals](docs/internals.md)
