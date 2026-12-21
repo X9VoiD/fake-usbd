@@ -1,15 +1,18 @@
 mod client;
+mod observe;
+mod pcap;
 
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fake_usbd_protocol::{
-    BinaryFrame, BusEvent, ClientMessage, DaemonStatus, DisconnectPolicy, Ep0ReplyAction, HexBytes,
-    ServerMessage, encode_hex,
+    BinaryFrame, ClientMessage, DaemonStatus, DisconnectPolicy, Ep0ReplyAction, HexBytes,
+    ObserveCategory, ObserveFilter, ServerMessage, TapPayload, encode_hex,
 };
 use tokio::sync::mpsc;
 
@@ -17,6 +20,11 @@ use crate::client::{
     AutoEp0Mode, Client, ConnectError, DEFAULT_WS_URL, WsEvent, format_binary_frame_ndjson,
     read_profile_file,
 };
+use crate::observe::{
+    ClientFilter, GrepPattern, ObserveStdoutMatcher, ParsedTapLine, format_bus_event,
+    format_tap_text, parse_grep_hex, parse_observe_category, parse_tap_line,
+};
+use crate::pcap::PcapWriter;
 
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[command(name = "fake-usbd-cli", about = "WebSocket control client for fake-usbd")]
@@ -91,6 +99,42 @@ enum Command {
         #[arg(long, conflicts_with = "auto_ack")]
         auto_stall: bool,
     },
+    Observe {
+        #[arg(long, value_delimiter = ',', value_parser = parse_observe_category)]
+        category: Vec<ObserveCategory>,
+        #[arg(long, value_delimiter = ',', value_parser = parse_ep_addr)]
+        ep: Vec<u8>,
+        #[arg(long, conflicts_with_all = ["max_payload_bytes", "grep_hex"])]
+        metadata_only: bool,
+        #[arg(long)]
+        max_payload_bytes: Option<u32>,
+        #[arg(long)]
+        min_len: Option<u32>,
+        #[arg(long, value_parser = parse_grep_hex)]
+        grep_hex: Option<GrepPattern>,
+        #[arg(long, value_delimiter = ',', value_parser = parse_b_request)]
+        b_request: Vec<u8>,
+        #[arg(long)]
+        only_errors: bool,
+        #[arg(long)]
+        pcap: Option<PathBuf>,
+    },
+    ToPcap {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, value_delimiter = ',', value_parser = parse_observe_category)]
+        category: Vec<ObserveCategory>,
+        #[arg(long, value_delimiter = ',', value_parser = parse_ep_addr)]
+        ep: Vec<u8>,
+        #[arg(long)]
+        min_len: Option<u32>,
+        #[arg(long, value_parser = parse_grep_hex)]
+        grep_hex: Option<GrepPattern>,
+        #[arg(long, value_delimiter = ',', value_parser = parse_b_request)]
+        b_request: Vec<u8>,
+        #[arg(long)]
+        only_errors: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,25 +194,33 @@ fn parse_non_empty_token(value: &str) -> std::result::Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn parse_ep_addr(value: &str) -> std::result::Result<u8, String> {
+fn parse_u8_value(value: &str, label: &str) -> std::result::Result<u8, String> {
     let trimmed = value.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("invalid hex endpoint address '{value}'"));
+            return Err(format!("invalid hex {label} '{value}'"));
         }
         u8::from_str_radix(hex, 16)
-            .map_err(|_| format!("endpoint address '{value}' out of range (0..=255)"))
+            .map_err(|_| format!("{label} '{value}' out of range (0..=255)"))
     } else {
         if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid endpoint address '{value}'"));
+            return Err(format!("invalid {label} '{value}'"));
         }
         trimmed
             .parse::<u8>()
-            .map_err(|_| format!("endpoint address '{value}' out of range (0..=255)"))
+            .map_err(|_| format!("{label} '{value}' out of range (0..=255)"))
     }
+}
+
+fn parse_ep_addr(value: &str) -> std::result::Result<u8, String> {
+    parse_u8_value(value, "endpoint address")
+}
+
+fn parse_b_request(value: &str) -> std::result::Result<u8, String> {
+    parse_u8_value(value, "bRequest")
 }
 
 fn parse_u32_decimal(value: &str) -> std::result::Result<u32, String> {
@@ -635,6 +687,113 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             client.close().await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Observe {
+            category,
+            ep,
+            metadata_only,
+            max_payload_bytes,
+            min_len,
+            grep_hex,
+            b_request,
+            only_errors,
+            pcap: pcap_path,
+        } => {
+            let observe_filter = ObserveFilter {
+                categories: (!category.is_empty()).then(|| category.into_iter().collect()),
+                endpoints: (!ep.is_empty()).then(|| ep.into_iter().collect()),
+                include_payload: !metadata_only,
+                max_payload_bytes,
+            };
+            let client_filter = ClientFilter {
+                categories: None,
+                endpoints: None,
+                min_len,
+                grep_hex: grep_hex.map(|pattern| pattern.0),
+                b_requests: (!b_request.is_empty()).then(|| b_request.into_iter().collect()),
+                only_errors,
+            };
+
+            let Some(mut client) =
+                connect_observe_or_report(&cli.url, cli.token.as_deref(), observe_filter, cli.json)
+                    .await?
+            else {
+                return Ok(ExitCode::FAILURE);
+            };
+
+            let mut pcap_writer = match pcap_path {
+                Some(path) => {
+                    if metadata_only {
+                        eprintln!(
+                            "warning: --pcap with --metadata-only omits packet payload bytes"
+                        );
+                    }
+                    if max_payload_bytes.is_some() {
+                        eprintln!(
+                            "warning: --pcap with --max-payload-bytes truncates packet payload bytes"
+                        );
+                    }
+                    let file = File::create(&path).with_context(|| {
+                        format!("failed to create pcap file '{}'", path.display())
+                    })?;
+                    let mut writer = PcapWriter::new(BufWriter::new(file), true)
+                        .with_context(|| format!("failed to initialize '{}'", path.display()))?;
+                    writer.seed_from_status(client.initial_status());
+                    Some(writer)
+                }
+                None => None,
+            };
+
+            let loop_res = run_observe_loop(
+                &mut client,
+                &client_filter,
+                pcap_writer.as_mut(),
+                cli.json,
+            )
+            .await;
+
+            let finish_res = match pcap_writer.as_mut() {
+                Some(writer) => writer.finish(),
+                None => Ok(()),
+            };
+            let _ = client.close().await;
+            finish_res.context("failed to finalize pcap output")?;
+            loop_res?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ToPcap {
+            input,
+            output,
+            category,
+            ep,
+            min_len,
+            grep_hex,
+            b_request,
+            only_errors,
+        } => {
+            let filter = ClientFilter {
+                categories: (!category.is_empty()).then(|| category.into_iter().collect()),
+                endpoints: (!ep.is_empty()).then(|| ep.into_iter().collect()),
+                min_len,
+                grep_hex: grep_hex.map(|pattern| pattern.0),
+                b_requests: (!b_request.is_empty()).then(|| b_request.into_iter().collect()),
+                only_errors,
+            };
+            let (packets_written, records_skipped) = run_to_pcap(&input, &output, &filter)?;
+            if cli.json {
+                emit_stdout_line(
+                    &serde_json::json!({
+                        "packets_written": packets_written,
+                        "records_skipped": records_skipped,
+                    })
+                    .to_string(),
+                );
+            } else {
+                eprintln!(
+                    "wrote {packets_written} packet(s), skipped {records_skipped} record(s)"
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -644,7 +803,23 @@ async fn connect_or_report(
     read_only: bool,
     json: bool,
 ) -> Result<Option<Client>> {
-    match Client::connect(url, token, read_only).await {
+    handle_connect_result(Client::connect(url, token, read_only).await, json)
+}
+
+async fn connect_observe_or_report(
+    url: &str,
+    token: Option<&str>,
+    filter: ObserveFilter,
+    json: bool,
+) -> Result<Option<Client>> {
+    handle_connect_result(Client::connect_observe(url, token, filter).await, json)
+}
+
+fn handle_connect_result(
+    result: std::result::Result<Client, ConnectError>,
+    json: bool,
+) -> Result<Option<Client>> {
+    match result {
         Ok(client) => Ok(Some(client)),
         Err(ConnectError::Rejected(err_msg)) => {
             if json {
@@ -656,6 +831,153 @@ async fn connect_or_report(
         }
         Err(ConnectError::Other(err)) => Err(err),
     }
+}
+
+async fn run_observe_loop(
+    client: &mut Client,
+    filter: &ClientFilter,
+    mut pcap_writer: Option<&mut PcapWriter<BufWriter<File>>>,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let line = serde_json::to_string(client.welcome()).expect("server message is serializable");
+        if !try_emit_stdout_line(&line)? {
+            return Ok(());
+        }
+    }
+
+    let mut base_mono_us: Option<u64> = None;
+    let mut stdout_matcher = ObserveStdoutMatcher::default();
+
+    loop {
+        tokio::select! {
+            event = client.next_event() => {
+                match event? {
+                    Some(WsEvent::Text(ServerMessage::Tap { record })) => {
+                        let base = *base_mono_us.get_or_insert(record.mono_us);
+                        if let Some(writer) = pcap_writer.as_deref_mut() {
+                            writer.process_record(&record, filter)?;
+                        }
+                        if let TapPayload::Dropped { count } = record.payload {
+                            if json {
+                                let msg = ServerMessage::Tap { record };
+                                let line = serde_json::to_string(&msg).expect("tap record is serializable");
+                                if !try_emit_stdout_line(&line)? {
+                                    break;
+                                }
+                            } else {
+                                eprintln!("warning: dropped {count} tap record(s)");
+                            }
+                        } else if stdout_matcher.should_emit(&record, filter) {
+                            let line = if json {
+                                let msg = ServerMessage::Tap { record };
+                                serde_json::to_string(&msg).expect("tap record is serializable")
+                            } else {
+                                format_tap_text(&record, base)
+                            };
+                            if !try_emit_stdout_line(&line)? {
+                                break;
+                            }
+                        }
+                    }
+                    Some(WsEvent::Text(other)) => {
+                        if let ServerMessage::Error { .. } = &other {
+                            eprintln!("{}", format_server_message(&other));
+                        } else if !json {
+                            eprintln!("warning: ignoring unexpected message: {}", format_server_message(&other));
+                        }
+                    }
+                    Some(WsEvent::Binary(frame)) => {
+                        eprintln!("warning: ignoring unexpected binary frame: {frame:?}");
+                    }
+                    None => {
+                        eprintln!("connection closed by server");
+                        break;
+                    }
+                }
+            }
+            sig = tokio::signal::ctrl_c() => {
+                sig.context("failed to listen for Ctrl+C")?;
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn run_to_pcap(input: &Path, output: &Path, filter: &ClientFilter) -> Result<(u64, u64)> {
+    let in_file = if input.as_os_str() == "-" {
+        None
+    } else {
+        if output.exists()
+            && let (Ok(in_canon), Ok(out_canon)) = (std::fs::canonicalize(input), std::fs::canonicalize(output))
+            && in_canon == out_canon
+        {
+            anyhow::bail!(
+                "input '{}' and output '{}' refer to the same file",
+                input.display(),
+                output.display()
+            );
+        }
+        Some(
+            File::open(input)
+                .with_context(|| format!("failed to open input '{}'", input.display()))?,
+        )
+    };
+
+    let file = File::create(output)
+        .with_context(|| format!("failed to create pcap file '{}'", output.display()))?;
+    let mut writer = PcapWriter::new(BufWriter::new(file), false)
+        .with_context(|| format!("failed to initialize '{}'", output.display()))?;
+
+    let (packets_written, records_skipped) = if let Some(in_file) = in_file {
+        convert_ndjson_to_pcap(BufReader::new(in_file), &mut writer, filter)?
+    } else {
+        let stdin = io::stdin();
+        convert_ndjson_to_pcap(stdin.lock(), &mut writer, filter)?
+    };
+
+    writer
+        .finish()
+        .with_context(|| format!("failed to finalize '{}'", output.display()))?;
+    Ok((packets_written, records_skipped))
+}
+
+fn convert_ndjson_to_pcap<R: BufRead, W: Write>(
+    mut reader: R,
+    writer: &mut PcapWriter<W>,
+    filter: &ClientFilter,
+) -> Result<(u64, u64)> {
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    let mut records_skipped = 0u64;
+
+    loop {
+        line.clear();
+        let next_line_no = line_no + 1;
+        let bytes_read = reader
+            .read_line(&mut line)
+            .with_context(|| format!("line {next_line_no}: failed to read input"))?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_no = next_line_no;
+
+        match parse_tap_line(&line, line_no)? {
+            ParsedTapLine::Welcome(status) | ParsedTapLine::Status(status) => {
+                writer.seed_from_status(&status);
+            }
+            ParsedTapLine::Tap(record) => {
+                if !writer.process_record(&record, filter)? {
+                    records_skipped += 1;
+                }
+            }
+            ParsedTapLine::Ignored => {}
+        }
+    }
+
+    Ok((writer.packets_written(), records_skipped))
 }
 
 async fn run_monitor_loop(
@@ -996,10 +1318,17 @@ fn print_server_message(msg: &ServerMessage, json: bool) {
 }
 
 fn emit_stdout_line(line: &str) {
+    let _ = try_emit_stdout_line(line);
+}
+
+fn try_emit_stdout_line(line: &str) -> io::Result<bool> {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    let _ = writeln!(handle, "{line}");
-    let _ = handle.flush();
+    match writeln!(handle, "{line}").and_then(|()| handle.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn print_prompt() {
@@ -1109,35 +1438,7 @@ fn format_server_message(msg: &ServerMessage) -> String {
             Some(id) => format!("error [{code:?}] (req {id}): {message}"),
             None => format!("error [{code:?}]: {message}"),
         },
-    }
-}
-
-fn format_bus_event(event: &BusEvent) -> String {
-    match event {
-        BusEvent::Connect { resolved_endpoints } => {
-            format!("event connect endpoints={}", resolved_endpoints.len())
-        }
-        BusEvent::Reset => "event reset".to_owned(),
-        BusEvent::Suspend => "event suspend".to_owned(),
-        BusEvent::Resume => "event resume".to_owned(),
-        BusEvent::Disconnect => "event disconnect".to_owned(),
-        BusEvent::SetConfiguration { value } => format!("event set_configuration value={value}"),
-        BusEvent::SetInterface {
-            interface,
-            alt_setting,
-        } => format!("event set_interface interface={interface} alt_setting={alt_setting}"),
-        BusEvent::BufferWritten {
-            buffer_id,
-            setup,
-            data,
-            total_len,
-            truncated,
-        } => format!(
-            "event buffer_written id={buffer_id} bmRequestType=0x{:02x} bRequest=0x{:02x} total_len={total_len} truncated={truncated} data={}",
-            setup.bm_request_type,
-            setup.b_request,
-            encode_hex(data.as_slice())
-        ),
+        ServerMessage::Tap { record } => format_tap_text(record, record.mono_us),
     }
 }
 
@@ -1429,5 +1730,242 @@ mod tests {
         assert!(parse_shell_line("ep0-data").is_err());
         assert!(parse_shell_line("apply").is_err());
         assert!(parse_shell_line("apply a.json --bad-flag").is_err());
+    }
+
+    #[test]
+    fn cli_parses_observe_flags_and_enforces_conflicts() {
+        let parsed = parse_cli(&[
+            "fake-usbd-cli",
+            "--json",
+            "observe",
+            "--category",
+            "ep0,ep_in",
+            "--category",
+            "ep_out",
+            "--ep",
+            "0x81,0x02",
+            "--ep",
+            "128",
+            "--max-payload-bytes",
+            "64",
+            "--min-len",
+            "2",
+            "--grep-hex",
+            "de ad",
+            "--b-request",
+            "0x06,9",
+            "--only-errors",
+            "--pcap",
+            "cap.pcap",
+        ])
+        .unwrap();
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            Command::Observe {
+                category: vec![
+                    ObserveCategory::Ep0,
+                    ObserveCategory::EpIn,
+                    ObserveCategory::EpOut,
+                ],
+                ep: vec![0x81, 0x02, 0x80],
+                metadata_only: false,
+                max_payload_bytes: Some(64),
+                min_len: Some(2),
+                grep_hex: Some(GrepPattern(vec![0xDE, 0xAD])),
+                b_request: vec![0x06, 9],
+                only_errors: true,
+                pcap: Some(PathBuf::from("cap.pcap")),
+            }
+        );
+
+        let metadata_only = parse_cli(&["fake-usbd-cli", "observe", "--metadata-only"]).unwrap();
+        assert_eq!(
+            metadata_only.command,
+            Command::Observe {
+                category: vec![],
+                ep: vec![],
+                metadata_only: true,
+                max_payload_bytes: None,
+                min_len: None,
+                grep_hex: None,
+                b_request: vec![],
+                only_errors: false,
+                pcap: None,
+            }
+        );
+
+        assert!(
+            parse_cli(&[
+                "fake-usbd-cli",
+                "observe",
+                "--metadata-only",
+                "--max-payload-bytes",
+                "32",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_cli(&[
+                "fake-usbd-cli",
+                "observe",
+                "--metadata-only",
+                "--grep-hex",
+                "aa",
+            ])
+            .is_err()
+        );
+        assert!(parse_cli(&["fake-usbd-cli", "observe", "--grep-hex", ""]).is_err());
+        assert!(parse_cli(&["fake-usbd-cli", "observe", "--category", "invalid"]).is_err());
+        assert!(parse_cli(&["fake-usbd-cli", "observe", "--b-request", "256"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_to_pcap_with_stdin_and_filters() {
+        let parsed = parse_cli(&[
+            "fake-usbd-cli",
+            "to-pcap",
+            "-",
+            "out.pcap",
+            "--category",
+            "ep_in,ep_out",
+            "--ep",
+            "0x81",
+            "--min-len",
+            "1",
+            "--grep-hex",
+            "0102",
+            "--b-request",
+            "0x09",
+            "--only-errors",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::ToPcap {
+                input: PathBuf::from("-"),
+                output: PathBuf::from("out.pcap"),
+                category: vec![ObserveCategory::EpIn, ObserveCategory::EpOut],
+                ep: vec![0x81],
+                min_len: Some(1),
+                grep_hex: Some(GrepPattern(vec![0x01, 0x02])),
+                b_request: vec![0x09],
+                only_errors: true,
+            }
+        );
+        assert!(parse_cli(&["fake-usbd-cli", "to-pcap", "-", "out.pcap", "--grep-hex", ""]).is_err());
+    }
+
+    #[test]
+    fn convert_ndjson_to_pcap_seeds_state_and_reports_malformed_line_number() {
+        let status = DaemonStatus {
+            active_config: Some(1),
+            resolved_endpoints: vec![fake_usbd_protocol::ResolvedEndpoint {
+                ep_addr: 0x81,
+                config_value: 1,
+                interface: 0,
+                alt_setting: 0,
+                transfer: fake_usbd_protocol::EpTransfer::Interrupt,
+                max_packet_size: 8,
+                hw_name: "ep1".to_owned(),
+                halted: false,
+                wedged: false,
+            }],
+            ..DaemonStatus::default()
+        };
+        let welcome = serde_json::to_string(&ServerMessage::Welcome {
+            protocol_version: fake_usbd_protocol::PROTOCOL_VERSION,
+            daemon_version: "0.1.0".to_owned(),
+            auth_required: false,
+            role: fake_usbd_protocol::ClientRole::Observer,
+            status,
+        })
+        .unwrap();
+        let submit = serde_json::to_string(&fake_usbd_protocol::TapRecord {
+            seq: 1,
+            ts_unix_ms: 1_000,
+            mono_us: 100,
+            payload: TapPayload::EpInSubmit {
+                ep_addr: 0x81,
+                request_id: 1,
+                zero: false,
+                data: HexBytes(vec![0xDE, 0xAD]),
+                data_len: 2,
+                truncated: false,
+            },
+        })
+        .unwrap();
+        let complete = serde_json::to_string(&ServerMessage::Tap {
+            record: fake_usbd_protocol::TapRecord {
+                seq: 2,
+                ts_unix_ms: 1_001,
+                mono_us: 200,
+                payload: TapPayload::EpInComplete {
+                    ep_addr: 0x81,
+                    request_id: 1,
+                    ok: true,
+                    bytes_written: 2,
+                    error: None,
+                },
+            },
+        })
+        .unwrap();
+        let dropped = serde_json::to_string(&fake_usbd_protocol::TapRecord {
+            seq: 0,
+            ts_unix_ms: 1_002,
+            mono_us: 300,
+            payload: TapPayload::Dropped { count: 4 },
+        })
+        .unwrap();
+
+        let input = format!("{welcome}\n\n{submit}\n{complete}\n{dropped}\n");
+        let mut out = Vec::new();
+        let mut writer = PcapWriter::new(&mut out, false).unwrap();
+        let filter = ClientFilter {
+            grep_hex: Some(vec![0xDE, 0xAD]),
+            ..ClientFilter::default()
+        };
+        let (written, skipped) =
+            convert_ndjson_to_pcap(io::Cursor::new(input.as_bytes()), &mut writer, &filter)
+                .unwrap();
+        writer.finish().unwrap();
+
+        assert_eq!(written, 2);
+        assert_eq!(skipped, 1);
+
+        let bad_input = format!("{welcome}\n{submit}\n{{bad\n");
+        let mut bad_out = Vec::new();
+        let mut bad_writer = PcapWriter::new(&mut bad_out, false).unwrap();
+        let err = convert_ndjson_to_pcap(
+            io::Cursor::new(bad_input.as_bytes()),
+            &mut bad_writer,
+            &ClientFilter::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("line 3"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_to_pcap_does_not_create_output_on_missing_input_or_same_path() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fake-usbd-cli-topcap-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.ndjson");
+        let out = dir.join("out.pcap");
+
+        let err = run_to_pcap(&missing, &out, &ClientFilter::default()).unwrap_err();
+        assert!(err.to_string().contains("failed to open input"));
+        assert!(!out.exists());
+
+        std::fs::write(&out, b"keep-me").unwrap();
+        let same_err = run_to_pcap(&out, &out, &ClientFilter::default()).unwrap_err();
+        assert!(same_err.to_string().contains("same file"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"keep-me");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

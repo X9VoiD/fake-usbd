@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fake_usbd_protocol::{
     BinaryFrame, ClientMessage, ClientRole, ErrorCode, MAX_PRE_AUTH_MESSAGE_BYTES,
-    MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage,
+    MAX_WS_MESSAGE_BYTES, ObserveFilter, PROTOCOL_VERSION, ServerMessage, TapRecord,
 };
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::engine::{EngineCmd, EngineHandles, LANE1_CHANNEL_CAP, Lane1Item, UrgentCmd};
+use crate::tap::TapSubscription;
 use crate::workers::OutPacketReceiver;
 
 pub const PRE_AUTH_MAX_TOTAL: usize = 8;
@@ -230,8 +231,8 @@ async fn handle_connection(
     };
 
     let hello_res = tokio::time::timeout_at(deadline, read_hello(&mut ws, &auth)).await;
-    let read_only = match hello_res {
-        Ok(Some(read_only)) => read_only,
+    let (read_only, observe) = match hello_res {
+        Ok(Some(pair)) => pair,
         Ok(None) => return,
         Err(_) => {
             tracing::debug!("pre-auth Hello timed out");
@@ -247,6 +248,18 @@ async fn handle_connection(
         };
         drop(pre_auth_guard);
 
+        let tap_sub = match observe {
+            Some(filter) => match engine.tap.try_subscribe(filter) {
+                Ok(sub) => Some(sub),
+                Err(()) => {
+                    send_error_and_close(&mut ws, ErrorCode::Busy, "tap subscriber limit reached")
+                        .await;
+                    return;
+                }
+            },
+            None => None,
+        };
+
         let welcome = ServerMessage::Welcome {
             protocol_version: PROTOCOL_VERSION,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -257,7 +270,7 @@ async fn handle_connection(
         if send_json_message(&mut ws, &welcome).await.is_err() {
             return;
         }
-        run_observer(ws, engine, observer_permit).await;
+        run_observer(ws, engine, observer_permit, tap_sub).await;
     } else {
         let Ok(controller_permit) = engine.controller_sem.clone().try_acquire_owned() else {
             send_error_and_close(&mut ws, ErrorCode::Busy, "another controller is active").await;
@@ -299,7 +312,10 @@ async fn handle_connection(
     }
 }
 
-async fn read_hello(ws: &mut WebSocketStream<TcpStream>, auth: &AuthState) -> Option<bool> {
+async fn read_hello(
+    ws: &mut WebSocketStream<TcpStream>,
+    auth: &AuthState,
+) -> Option<(bool, Option<ObserveFilter>)> {
     let mut ping_count: u8 = 0;
 
     while let Some(item) = ws.next().await {
@@ -340,6 +356,7 @@ async fn read_hello(ws: &mut WebSocketStream<TcpStream>, auth: &AuthState) -> Op
                     protocol_version,
                     token,
                     read_only,
+                    observe,
                 } = parsed
                 else {
                     send_error_and_close(ws, ErrorCode::AuthRequired, "expected hello message")
@@ -381,7 +398,17 @@ async fn read_hello(ws: &mut WebSocketStream<TcpStream>, auth: &AuthState) -> Op
                     return None;
                 }
 
-                return Some(read_only);
+                if !read_only && observe.is_some() {
+                    send_error_and_close(
+                        ws,
+                        ErrorCode::InvalidRequest,
+                        "observe is only allowed for read_only observers",
+                    )
+                    .await;
+                    return None;
+                }
+
+                return Some((read_only, observe));
             }
             Message::Binary(bin) => {
                 if bin.len() > MAX_PRE_AUTH_MESSAGE_BYTES {
@@ -408,10 +435,18 @@ async fn read_hello(ws: &mut WebSocketStream<TcpStream>, auth: &AuthState) -> Op
     None
 }
 
+async fn recv_opt_tap(sub: Option<&mut TapSubscription>) -> Option<TapRecord> {
+    match sub {
+        Some(sub) => sub.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_observer(
     mut ws: WebSocketStream<TcpStream>,
     engine: EngineHandles,
     _permit: OwnedSemaphorePermit,
+    mut tap_sub: Option<TapSubscription>,
 ) {
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await;
@@ -494,6 +529,14 @@ async fn run_observer(
                         }
                     }
                     Message::Frame(_) => {}
+                }
+            }
+            record_opt = recv_opt_tap(tap_sub.as_mut()), if tap_sub.is_some() => {
+                let Some(record) = record_opt else {
+                    break;
+                };
+                if send_json_message(&mut ws, &ServerMessage::Tap { record }).await.is_err() {
+                    break;
                 }
             }
             _ = ping_interval.tick() => {
@@ -769,7 +812,24 @@ async fn handle_controller_binary(
                 data,
             }) {
                 Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(mpsc::error::TrySendError::Full(cmd)) => {
+                    if let EngineCmd::EpInData {
+                        ep_addr,
+                        request_id,
+                        zero,
+                        data,
+                        ..
+                    } = cmd
+                    {
+                        engine.tap.emit_ep_in_submit(ep_addr, request_id, zero, &data);
+                        engine.tap.emit_ep_in_complete(
+                            ep_addr,
+                            request_id,
+                            false,
+                            0,
+                            Some("daemon command queue full".to_owned()),
+                        );
+                    }
                     send_json_message(
                         ws,
                         &ServerMessage::EpWriteResult {
@@ -821,7 +881,8 @@ async fn try_send_cmd(
 ) -> Result<(), ()> {
     match engine.cmd_tx.try_send(cmd) {
         Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Full(_)) => {
+        Err(mpsc::error::TrySendError::Full(cmd)) => {
+            crate::engine::emit_cmd_busy_tap(&engine.tap, &cmd);
             send_json_message(
                 ws,
                 &ServerMessage::Error {

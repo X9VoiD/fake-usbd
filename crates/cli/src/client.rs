@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use fake_usbd_protocol::{
     BinaryFrame, ClientMessage, DaemonStatus, DeviceProfile, Ep0ReplyAction, HexBytes,
-    MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION, ServerMessage, SetupPacket, encode_hex,
+    MAX_WS_MESSAGE_BYTES, ObserveFilter, PROTOCOL_VERSION, ServerMessage, SetupPacket, encode_hex,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -162,6 +162,23 @@ impl Client {
         token: Option<&str>,
         read_only: bool,
     ) -> std::result::Result<Self, ConnectError> {
+        Self::connect_with_hello(url, token, read_only, None).await
+    }
+
+    pub async fn connect_observe(
+        url: &str,
+        token: Option<&str>,
+        filter: ObserveFilter,
+    ) -> std::result::Result<Self, ConnectError> {
+        Self::connect_with_hello(url, token, true, Some(filter)).await
+    }
+
+    async fn connect_with_hello(
+        url: &str,
+        token: Option<&str>,
+        read_only: bool,
+        observe: Option<ObserveFilter>,
+    ) -> std::result::Result<Self, ConnectError> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
@@ -185,6 +202,7 @@ impl Client {
             protocol_version: PROTOCOL_VERSION,
             token: token.map(str::to_owned),
             read_only,
+            observe,
         };
         client.send_json(&hello).await?;
 

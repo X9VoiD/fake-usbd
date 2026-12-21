@@ -11,6 +11,7 @@ use fake_usbd_protocol::{
 use tokio::sync::{Notify, mpsc};
 
 use crate::backend::{BackendError, EpHandle, GadgetSession, RawUsbEvent};
+use crate::tap::TapHub;
 
 pub const EVENT_CHANNEL_CAP: usize = 64;
 pub const IN_DONE_CHANNEL_CAP: usize = 512;
@@ -762,6 +763,7 @@ pub enum EpWorker {
 }
 
 impl EpWorker {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_out(
         session: Arc<dyn GadgetSession>,
         handle: EpHandle,
@@ -770,6 +772,7 @@ impl EpWorker {
         w_max_packet_size: u16,
         controller_detached: bool,
         registry_notify: Arc<Notify>,
+        tap: TapHub,
     ) -> Result<Self, BackendError> {
         let transfer_len =
             compute_out_transfer_len(transfer, w_max_packet_size).ok_or(BackendError::InvalidEndpoint)?;
@@ -808,6 +811,7 @@ impl EpWorker {
                     match session.ep_read(handle, transfer_len) {
                         Ok(data) => {
                             // Empty Vec is a valid USB ZLP.
+                            tap.emit_ep_out(ep_addr, &data);
                             queue_clone.push(data);
                             registry_notify.notify_one();
                         }
@@ -851,6 +855,7 @@ impl EpWorker {
         handle: EpHandle,
         ep_addr: u8,
         in_done_tx: mpsc::Sender<InDone>,
+        tap: TapHub,
     ) -> Self {
         let queue = Arc::new(InQueue::new());
         let queue_clone = Arc::clone(&queue);
@@ -886,6 +891,7 @@ impl EpWorker {
                         Ok(written) => {
                             let _ = emit_in_done(
                                 &in_done_tx,
+                                &tap,
                                 InDone {
                                     controller_id: job.controller_id,
                                     ep_addr,
@@ -906,6 +912,7 @@ impl EpWorker {
                             let err_msg = format!("partial write after {bytes_written} bytes: {source}");
                             let _ = emit_in_done(
                                 &in_done_tx,
+                                &tap,
                                 InDone {
                                     controller_id: job.controller_id,
                                     ep_addr,
@@ -918,12 +925,19 @@ impl EpWorker {
                                 },
                             );
                             if is_fatal {
-                                fail_remaining_in_queue(&queue_clone, &in_done_tx, ep_addr, &err_msg);
+                                fail_remaining_in_queue(
+                                    &queue_clone,
+                                    &in_done_tx,
+                                    &tap,
+                                    ep_addr,
+                                    &err_msg,
+                                );
                             }
                         }
                         Err(BackendError::Interrupted) => {
                             let _ = emit_in_done(
                                 &in_done_tx,
+                                &tap,
                                 InDone {
                                     controller_id: job.controller_id,
                                     ep_addr,
@@ -940,6 +954,7 @@ impl EpWorker {
                             let err_msg = err.to_string();
                             let _ = emit_in_done(
                                 &in_done_tx,
+                                &tap,
                                 InDone {
                                     controller_id: job.controller_id,
                                     ep_addr,
@@ -951,7 +966,13 @@ impl EpWorker {
                                     is_fatal: true,
                                 },
                             );
-                            fail_remaining_in_queue(&queue_clone, &in_done_tx, ep_addr, &err_msg);
+                            fail_remaining_in_queue(
+                                &queue_clone,
+                                &in_done_tx,
+                                &tap,
+                                ep_addr,
+                                &err_msg,
+                            );
                         }
                     }
                 }
@@ -1206,10 +1227,19 @@ impl EpWorker {
     }
 }
 
-fn emit_in_done(tx: &mpsc::Sender<InDone>, done: InDone) -> bool {
+fn emit_in_done(tx: &mpsc::Sender<InDone>, tap: &TapHub, done: InDone) -> bool {
     match tx.try_send(done) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Closed(lost)) => {
+            tap.emit_ep_in_complete(
+                lost.ep_addr,
+                lost.request_id,
+                lost.ok,
+                lost.bytes_written,
+                lost.error,
+            );
+            false
+        }
         Err(mpsc::error::TrySendError::Full(lost)) => {
             tracing::error!(
                 ep_addr = lost.ep_addr,
@@ -1224,6 +1254,7 @@ fn emit_in_done(tx: &mpsc::Sender<InDone>, done: InDone) -> bool {
 fn fail_remaining_in_queue(
     queue: &Arc<InQueue>,
     in_done_tx: &mpsc::Sender<InDone>,
+    tap: &TapHub,
     ep_addr: u8,
     reason: &str,
 ) {
@@ -1238,6 +1269,7 @@ fn fail_remaining_in_queue(
     for item in drained {
         let _ = emit_in_done(
             in_done_tx,
+            tap,
             InDone {
                 controller_id: item.controller_id,
                 ep_addr,

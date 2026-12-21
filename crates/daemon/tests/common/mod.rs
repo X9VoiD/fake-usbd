@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use fake_usbd::backend::mock::{MockBackend, MockController};
 use fake_usbd::backend::{EpInfo, UdcEntry, UsbBackend};
-use fake_usbd::engine::{self, EngineConfig};
+use fake_usbd::engine::{self, EngineConfig, EngineHandles};
 use fake_usbd::server::{self, ServerConfig};
 use fake_usbd_protocol::{
     BinaryFrame, ClientMessage, ConfigDescriptorInput, ControlAction, ControlRule, DescriptorSpec,
     DeviceDescriptorInput, DeviceProfile, DisconnectPolicy, EndpointAddressSpec, EpTransfer,
-    FallbackAction, HexBytes, InterfaceSpec, PROTOCOL_VERSION, ServerMessage, SetupMatcher,
-    StringsSpec, UsbSpeed,
+    FallbackAction, HexBytes, InterfaceSpec, ObserveFilter, PROTOCOL_VERSION, ServerMessage,
+    SetupMatcher, StringsSpec, UsbSpeed,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,6 +26,7 @@ pub type WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct TestHarness {
     pub addr: SocketAddr,
     pub mock: MockController,
+    pub handles: EngineHandles,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: tokio::task::JoinHandle<()>,
     engine_task: tokio::task::JoinHandle<()>,
@@ -71,7 +72,7 @@ impl TestHarness {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let config = ServerConfig {
             auth_token: None,
-            engine: handles,
+            engine: handles.clone(),
         };
         let server_task = tokio::spawn(async move {
             let _ = server::serve(listener, config, async {
@@ -82,6 +83,7 @@ impl TestHarness {
         Self {
             addr,
             mock,
+            handles,
             shutdown_tx: Some(shutdown_tx),
             server_task,
             engine_task,
@@ -103,7 +105,7 @@ impl TestHarness {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let config = ServerConfig {
             auth_token: None,
-            engine: handles,
+            engine: handles.clone(),
         };
         let server_task = tokio::spawn(async move {
             let _ = server::serve(listener, config, async {
@@ -114,6 +116,7 @@ impl TestHarness {
         Self {
             addr,
             mock,
+            handles,
             shutdown_tx: Some(shutdown_tx),
             server_task,
             engine_task,
@@ -130,6 +133,7 @@ impl TestHarness {
                 protocol_version: PROTOCOL_VERSION,
                 token: None,
                 read_only: false,
+                observe: None,
             },
         )
         .await;
@@ -147,6 +151,28 @@ impl TestHarness {
                 protocol_version: PROTOCOL_VERSION,
                 token: None,
                 read_only: true,
+                observe: None,
+            },
+        )
+        .await;
+        let welcome = recv_json(&mut ws).await;
+        (ws, welcome)
+    }
+
+    pub async fn connect_observer_with_filter(
+        &self,
+        filter: ObserveFilter,
+    ) -> (WsClient, ServerMessage) {
+        let (mut ws, _) = connect_async(format!("ws://{}", self.addr))
+            .await
+            .expect("connect");
+        send_json(
+            &mut ws,
+            &ClientMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                token: None,
+                read_only: true,
+                observe: Some(filter),
             },
         )
         .await;

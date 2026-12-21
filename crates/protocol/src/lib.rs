@@ -1,6 +1,7 @@
 pub mod descriptor;
 pub mod hex_bytes;
 pub mod profile;
+pub mod tap;
 pub mod u8_map;
 pub mod usb;
 pub mod wire;
@@ -17,6 +18,11 @@ pub use profile::{
     ControlAction, ControlRule, DEFAULT_FORWARD_TIMEOUT_MS, DeviceProfile, DisconnectPolicy,
     FallbackAction, MAX_BUFFERS, MAX_CONTROL_RULES, MAX_FORWARD_TIMEOUT_MS, MAX_STATIC_BYTES_LEN,
     MIN_FORWARD_TIMEOUT_MS, ProfileError, SetupMatcher, StaticBytes,
+};
+pub use tap::{
+    CommandTapDetail, Ep0Outcome, Ep0ReplyKind, Ep0SetupAction, Ep0Source, MAX_TAP_PAYLOAD_BYTES,
+    MAX_TAP_STRING_BYTES, ObserveCategory, ObserveFilter, TapPayload, TapRecord,
+    truncate_tap_string,
 };
 pub use usb::{
     EpDir, EpTransfer, HID_REQ_GET_IDLE, HID_REQ_GET_PROTOCOL, HID_REQ_GET_REPORT,

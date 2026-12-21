@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fake_usbd_protocol::{
-    ControlAction, ControlRule, DeviceProfile, ErrorCode, FallbackAction, MAX_BUFFER_BYTES,
-    MAX_EP0_OUT_LEN, ResolvedEndpoint, SetupPacket, USB_DT_CONFIGURATION, USB_DT_DEVICE,
-    USB_DT_STRING, USB_FEATURE_ENDPOINT_HALT, USB_REQ_CLEAR_FEATURE, USB_REQ_GET_CONFIGURATION,
-    USB_REQ_GET_DESCRIPTOR, USB_REQ_GET_INTERFACE, USB_REQ_GET_STATUS, USB_REQ_SET_ADDRESS,
-    USB_REQ_SET_CONFIGURATION, USB_REQ_SET_FEATURE, USB_REQ_SET_INTERFACE, USB_TYPE_STANDARD,
+    ControlAction, ControlRule, DeviceProfile, Ep0Source, ErrorCode, FallbackAction,
+    MAX_BUFFER_BYTES, MAX_EP0_OUT_LEN, ResolvedEndpoint, SetupPacket, USB_DT_CONFIGURATION,
+    USB_DT_DEVICE, USB_DT_STRING, USB_FEATURE_ENDPOINT_HALT, USB_REQ_CLEAR_FEATURE,
+    USB_REQ_GET_CONFIGURATION, USB_REQ_GET_DESCRIPTOR, USB_REQ_GET_INTERFACE, USB_REQ_GET_STATUS,
+    USB_REQ_SET_ADDRESS, USB_REQ_SET_CONFIGURATION, USB_REQ_SET_FEATURE, USB_REQ_SET_INTERFACE,
+    USB_TYPE_STANDARD,
 };
 
 use crate::allocator::ResolvedDescriptors;
@@ -244,24 +245,35 @@ impl RouterState {
 ///    absent, if the request is malformed, or if a descriptor is missing).
 /// 3. `default_unmatched`.
 pub fn decide(setup: SetupPacket, state: &RouterState) -> RouteDecision {
+    decide_with_source(setup, state).0
+}
+
+/// Evaluates an `EP0` setup packet and reports which routing tier matched.
+pub fn decide_with_source(setup: SetupPacket, state: &RouterState) -> (RouteDecision, Ep0Source) {
     let ep0_mps = state.ep0_max_packet_size();
 
     for rule in &state.control_rules {
         if rule.matcher.matches(&setup) {
-            return RouteDecision::Ep0(resolve_control_action(setup, &rule.action, state, ep0_mps));
+            return (
+                RouteDecision::Ep0(resolve_control_action(setup, &rule.action, state, ep0_mps)),
+                Ep0Source::Rule,
+            );
         }
     }
 
     if let Some(decision) = handle_standard_request(setup, state, ep0_mps) {
-        return decision;
+        return (decision, Ep0Source::Builtin);
     }
 
-    RouteDecision::Ep0(resolve_control_action(
-        setup,
-        &state.default_unmatched,
-        state,
-        ep0_mps,
-    ))
+    (
+        RouteDecision::Ep0(resolve_control_action(
+            setup,
+            &state.default_unmatched,
+            state,
+            ep0_mps,
+        )),
+        Ep0Source::Default,
+    )
 }
 
 /// Applies the `EP0` completion rules for a static byte response.

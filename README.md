@@ -11,6 +11,7 @@ In other words, you may emulate any USB device and control it through WebSocket,
 - Control, Interrupt, and Bulk transfers, multiple configurations and alternate settings, dynamic re-enumeration, and endpoint halt, clear-halt, and wedge operations.
 - WebSocket protocol pairing JSON text frames for control messages and events with 8-byte little-endian binary frames for raw payloads. Supports optional bearer token auth via `FAKE_USBD_TOKEN` and rejects unauthenticated upgrades with an `Origin` header.
 - Single active controller slot with concurrent read-only observers (`list_udcs`, `get_status`) and per-profile `detach` or `keep_attached` disconnect behavior.
+- Passive observer tap streaming (`observe`) for USB and control-plane events with server-side and client-side filtering, plus Wireshark-ready `.pcap` export (`to-pcap` and `observe --pcap`).
 
 ## Supported Hardware and Prerequisites
 
@@ -122,6 +123,23 @@ See [docs/cli.md](docs/cli.md) for workflows, interactive `shell` commands, and 
 | `ep-halt <ep_addr> [--clear \| --wedge]` | controller | Halt an active endpoint, clear halt and wedge, or wedge it |
 | `monitor [--auto-ack \| --auto-stall]` | controller | Stream bus events and forwarded `EP0` requests |
 | `shell [profile] [--auto-ack \| --auto-stall]` | controller | Interactive REPL with an optional startup profile |
+| `observe [filters] [--pcap <path>]` | observer | Stream filtered USB and control-plane tap records without claiming the controller slot |
+| `to-pcap <input\|-> <output> [filters]` | offline | Convert NDJSON tap captures (or stdin) to `LINKTYPE_USBPCAP` `.pcap` files |
+
+### Observe and PCAP Capture
+
+```sh
+# Stream NDJSON (line 1 is welcome for mid-session PCAP parity) while writing live.pcap
+fake-usbd-cli --json observe --pcap live.pcap | tee capture.ndjson
+
+# Convert the archive offline and keep only EP1 IN traffic
+fake-usbd-cli to-pcap capture.ndjson ep1-in.pcap --ep 0x81
+
+# Inspect in Wireshark or tshark (LINKTYPE_USBPCAP, DLT 249)
+tshark -r live.pcap
+```
+
+Avoid passing `--category` or `--ep` with `observe --pcap` when you need full endpoint metadata or `IN` payloads, because those filters run on the daemon before packets reach the PCAP encoder. When piping `observe --json` for `to-pcap`, omit client-side filters (`--min-len`, `--grep-hex`, `--only-errors`) as well and apply them in `to-pcap`. See [docs/cli.md](docs/cli.md#observer-tap-and-pcap-export) for all flags, filter caveats, and recipes.
 
 See [docs/cli.md](docs/cli.md) for flag conflict rules, workflow examples, and `shell` commands.
 

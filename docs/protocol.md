@@ -15,6 +15,7 @@ Related documents: [profile-schema.md](profile-schema.md) for profile JSON and d
 - [7. Device Lifecycle and State Transitions](#7-device-lifecycle-and-state-transitions)
 - [8. Binary Frame Byte Layouts](#8-binary-frame-byte-layouts)
 - [9. `EP0` Control Routing and Action Matrix](#9-ep0-control-routing-and-action-matrix)
+- [10. Observer Tap Stream](#10-observer-tap-stream)
 
 ## 1. Transport, Keepalive, and Endpoint
 
@@ -65,6 +66,9 @@ Because `fake-usbd` can emulate keyboards and other input devices, leaving the p
 | `MAX_EP_OUT_QUEUE_BYTES` | 524288 (512 KiB) | Maximum queued `OUT` bytes per endpoint before NAK backpressure |
 | `MAX_EP_OUT_QUEUE_ITEMS` | 256 | Maximum queued `OUT` packets per endpoint before NAK backpressure |
 | `MAX_BUFFER_BYTES` | 4096 (4 KiB) | Maximum size of any control buffer |
+| `MAX_TAP_PAYLOAD_BYTES` | 65536 (64 KiB) | Maximum payload bytes captured in any tap record before truncation |
+| `MAX_TAP_STRING_BYTES` | 1024 | Maximum UTF-8 bytes kept in echoed tap string fields |
+| `TAP_MAX_SUBSCRIBERS` | 6 | Maximum concurrent tap subscribers within the 8-observer cap |
 | `RECONNECT_SETTLE_MS` | 150 | Delay in ms after teardown before opening a new session during `configure(attach=true)` |
 
 For profile and descriptor limits, see [profile-schema.md](profile-schema.md#65-profile-and-descriptor-limits). For internal daemon constants, see [internals.md](internals.md#internal-constants).
@@ -107,10 +111,12 @@ sequenceDiagram
             S-->>C: error auth_failed (close)
         else 4. protocol_version != 1
             S-->>C: error version_mismatch (close)
-        else 5. Role cap full (1 controller / 8 observers)
+        else 5. read_only is false and observe is set
+            S-->>C: error invalid_request (close)
+        else 6. Role cap full (1 controller / 8 observers / 6 tap subscribers)
             S-->>C: error busy (close)
         else Accepted
-            S->>E: Register controller (if read_only is false)
+            S->>E: Register controller or subscribe tap (before welcome)
             S-->>C: welcome (with nested status)
         end
     end
@@ -127,9 +133,29 @@ sequenceDiagram
 }
 ```
 
+To subscribe to the passive observer tap stream, set `read_only` to `true` and include an optional `observe` object:
+
+```json
+{
+  "type": "hello",
+  "protocol_version": 1,
+  "token": "optional-shared-secret",
+  "read_only": true,
+  "observe": {
+    "categories": ["ep0", "ep_in", "ep_out"],
+    "endpoints": [0, 128, 129],
+    "include_payload": true,
+    "max_payload_bytes": 4096
+  }
+}
+```
+
 - `hello` must be the first frame other than `Ping`, `Pong`, or raw `Frame`.
 - `token` accepts omission or `null` and is ignored when auth is disabled.
 - `read_only` defaults to `false` when omitted and rejects `null`.
+- `observe` is optional and omitted on serialization when unset, keeping plain `hello` messages compatible with older protocol version 1 daemons that reject unknown fields.
+- Token authentication and `protocol_version` checks run before `observe` validation. Setting `observe` when `read_only` is `false` returns `error: invalid_request` and closes the connection.
+- For tap subscribers, registration runs after acquiring an observer slot and before sending `welcome`, preventing a race between `welcome` and early tap events.
 - Token comparison runs in constant time over SHA-256 digests.
 - Sending a second `hello` after authentication returns `error: invalid_request` with `request_id: null` without closing.
 
@@ -159,7 +185,7 @@ sequenceDiagram
 ### Roles and Observable Backpressure
 
 - **`controller` (`read_only: false`):** Single active owner allowed to configure, attach, detach, update buffers, answer `EP0` requests, send `IN` data, and manage halt or wedge state. Sending server-to-client binary kinds `0x02` or `0x03` returns `error: invalid_request` with `request_id: null` without closing.
-- **`observer` (`read_only: true`):** Up to 8 concurrent read-only connections. `list_udcs` and `get_status` never wait on active controller session operations. Mutating JSON messages, repeated `hello`, malformed JSON, or binary frames return `error: invalid_request` with `request_id: null` without closing.
+- **`observer` (`read_only: true`):** Up to 8 concurrent read-only connections. At most 6 (`TAP_MAX_SUBSCRIBERS`) may subscribe to the tap stream, reserving 2 slots for one-shot `list_udcs` and `get_status` diagnostics. Plain observers without `observe` receive no `tap` messages. `list_udcs` and `get_status` never wait on active controller session operations. Mutating JSON messages, repeated `hello`, malformed JSON, or binary frames return `error: invalid_request` with `request_id: null` without closing.
 - **Backpressure:**
   - `buffer_written` notifications drop under heavy outbound load to protect control traffic.
   - A slow controller that fills the outbound control queue is disconnected, except for `list_udcs` replies, which drop silently. On a forwarded `EP0` request expecting a reply, its `fallback` runs immediately.
@@ -237,8 +263,8 @@ All enums serialize as `snake_case`:
 | `auth_required` | Non-`hello` sent before handshake, or auth enabled with missing or `null` token | Yes |
 | `auth_failed` | Auth enabled and token does not match | Yes |
 | `version_mismatch` | `hello.protocol_version != 1` | Yes |
-| `busy` | Role cap full at handshake, mutating command during `attaching`/`detaching`, or command queue full | Yes pre-auth; No post-auth |
-| `invalid_request` | Pre-auth: binary <= 4096 B, malformed JSON, or unknown field. Frame or reply: repeated `hello`, observer mutating or binary frame, controller `0x02`/`0x03`, invalid `0x04` or `ep0_response` shape, or invalid reply to pending `0x03`. Command: `attach` while attached, ambiguous UDC match, or invalid/inactive/`EP0` `ep_addr`. | Yes pre-auth; No post-auth |
+| `busy` | Role cap or tap subscriber limit full at handshake, mutating command during `attaching`/`detaching`, or command queue full | Yes pre-auth; No post-auth |
+| `invalid_request` | Pre-auth: binary <= 4096 B, malformed JSON, unknown field, or `observe` set with `read_only: false`. Frame or reply: repeated `hello`, observer mutating or binary frame, controller `0x02`/`0x03`, invalid `0x04` or `ep0_response` shape, or invalid reply to pending `0x03`. Command: `attach` while attached, ambiguous UDC match, or invalid/inactive/`EP0` `ep_addr`. | Yes pre-auth; No post-auth |
 | `invalid_profile` | Profile validation or descriptor compilation fails | No |
 | `unknown_buffer` | `update_buffer` names a buffer absent from the profile | No |
 | `unknown_request` | Nonzero `request_id` does not match a pending reply-expected `0x03` | No |
@@ -305,7 +331,7 @@ All `ClientMessage` variants use `"type"` as their `snake_case` discriminator an
 
 | `type` | Fields | Notes |
 | --- | --- | --- |
-| `hello` | `protocol_version: u16`, `token?: string \| null`, `read_only?: bool` | Must be first. `read_only` defaults to `false` and rejects `null`. |
+| `hello` | `protocol_version: u16`, `token?: string \| null`, `read_only?: bool`, `observe?: ObserveFilter \| null` | Must be first. `read_only` defaults to `false` and rejects `null`. `observe` requires `read_only: true` and is omitted when unset. |
 | `list_udcs` | `request_id?: u32 \| null` | Allowed for both roles. Controller calls wait behind active session ops, and the reply drops silently if the outbound queue is full. |
 | `get_status` | `request_id?: u32 \| null` | Allowed for both roles. Controller calls wait behind active session ops. |
 | `configure` | `request_id?: u32 \| null`, `profile: DeviceProfile`, `attach: bool` | `attach` is required and rejects `null`. Pre-validates profile (and UDC when `attach: true`) before detaching any live session. Ambiguous UDC returns `invalid_request`. |
@@ -328,6 +354,7 @@ All `ClientMessage` variants use `"type"` as their `snake_case` discriminator an
 | `configured` | `request_id: u32 \| null`, `warnings: string[]` | Terminal reply for `configure`. Omitted if disconnected mid-operation. With `attach: true`, sent after session open. See Section 7 for rollback rules. |
 | `usb_event` | `event: BusEvent` | Asynchronous bus notification |
 | `ep_write_result` | `ep_addr: u8`, `request_id: u32`, `ok: bool`, `bytes_written: u32`, `error: string \| null` | Completion for `0x01 EpInData`, except writes discarded during explicit `detach` |
+| `tap` | `record: TapRecord` | Passive USB or control-plane trace event sent only to observers that subscribed via `hello.observe`. See [Section 10](#10-observer-tap-stream). |
 | `error` | `code: ErrorCode`, `message: string`, `request_id: u32 \| null` | Protocol, validation, state, or backend error |
 
 ### `BusEvent` Variants (inside `usb_event.event`)
@@ -554,3 +581,102 @@ sequenceDiagram
 | `wLength == 0` | 1 | `ep0_response` (`ack` or `stall`) | `0x04 Ep0InData` returns `invalid_request` echoing `request_id`; request stays pending |
 | `OUT`, `wLength > 0` | 0 | None | Any nonzero `request_id` reply returns `unknown_request`; `0x04` with ID 0 fails with `invalid_request` |
 | Unknown or expired ID | N/A | N/A | Returns `unknown_request` without affecting the session |
+
+## 10. Observer Tap Stream
+
+An observer subscribes by passing an `ObserveFilter` object in `hello.observe` with `read_only: true`. Matched events arrive as `ServerMessage::Tap` frames whose `"record"` field holds a `TapRecord`. Using `"record"` avoids triple `"event.event.event"` nesting for bus events.
+
+Any authenticated observer can subscribe to the tap stream and read USB payloads plus state-mutating control commands such as `update_buffer` and `configure`. When authentication is disabled, loopback clients can do the same. `hello` frames and `FAKE_USBD_TOKEN` are never emitted into the tap stream.
+
+### `ObserveFilter` and `ObserveCategory`
+
+`ObserveFilter` rejects unknown fields. All fields are optional and use the defaults listed below:
+
+| Field | Type | Default | Semantics |
+| --- | --- | --- | --- |
+| `categories` | `ObserveCategory[] \| null` | `null` | `null` matches all categories. An empty array `[]` matches only `dropped` notices. |
+| `endpoints` | `u8[] \| null` | `null` | `null` matches all events. Otherwise matches strictly when the record has an `ep_addr` in the set. `EP0` uses `0x00` (0) for `OUT` and `0x80` (128) for `IN`. Unknown addresses match nothing. |
+| `include_payload` | `bool` | `true` | When `false`, clears `data` to `""`, keeps length fields intact, and marks `truncated: true` when the original length was nonzero. |
+| `max_payload_bytes` | `u32 \| null` | `null` | Optional byte cap for `data`. Effective cap is `min(max_payload_bytes, 65536)`. Value 0 clears `data` while preserving lengths. |
+
+`ObserveCategory` values (`snake_case`): `"bus"`, `"ep0"`, `"ep_in"`, `"ep_out"`, `"control"`.
+
+Payload and string limits:
+
+- `MAX_TAP_PAYLOAD_BYTES` (65536 bytes) caps every tap payload before fan-out, preserving the original `data_len` or `total_len` and setting `truncated: true` when truncated.
+- Existing `truncated: true` flags are always preserved, such as `buffer_written` previews over 256 bytes, even when `max_payload_bytes` exceeds 256.
+- Zero-length packets stay `truncated: false` under both `include_payload: false` and `max_payload_bytes: 0`.
+- `MAX_TAP_STRING_BYTES` (1024 bytes) caps echoed untrusted strings on UTF-8 character boundaries so frames stay within `MAX_WS_MESSAGE_BYTES` (1048576 bytes). This applies to `profile_name`, `command.detail.buffer_id`, `bus.event.buffer_written.buffer_id`, `command_result.message`, `command_result.warnings` entries, `ep0_reply.error`, `ep0_complete.error`, and `ep_in_complete.error`.
+- When `endpoints` is set, non-endpoint events are excluded (`bus`, non-endpoint `control`, and uncorrelated `ep0_reply` where `ep_addr` is `null`).
+- `dropped` records always bypass `categories` and `endpoints` filters.
+
+### `TapRecord` Envelope
+
+Every `ServerMessage::Tap` wraps a `TapRecord` under `"record"`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `seq` | `u64` | Monotonic daemon-wide sequence number starting at 1. Always 0 for per-subscriber `dropped` notices. |
+| `ts_unix_ms` | `u64` | Wall-clock Unix timestamp in milliseconds |
+| `mono_us` | `u64` | Monotonic daemon clock timestamp in microseconds |
+| payload fields | flattened | Fields from `TapPayload`, tagged by `"kind"` in `snake_case`. Optional fields serialize as `null`, and empty arrays serialize as `[]`. |
+
+### Tap Helper Enums and `CommandTapDetail`
+
+All enums serialize as `snake_case`:
+
+- `Ep0Source`: `"rule"`, `"builtin"`, `"default"`, `"fallback"`, `"unrouted"`. `"unrouted"` is used when a deferred `SETUP` is dropped before routing.
+- `Ep0SetupAction`: `"write_in"`, `"read_out"`, `"read_out_buffer"`, `"read_out_notify"`, `"stall"`, `"forward"`, `"set_configuration"`, `"set_interface"`, `"set_endpoint_halt"`, `"clear_endpoint_halt"`, `"deferred_dropped"`.
+- `Ep0ReplyKind`: `"ack"`, `"stall"`, `"in_data"`.
+- `Ep0Outcome`: `"written"`, `"read"`, `"stalled"`, `"error"`, `"stale"`.
+
+`CommandTapDetail` is tagged by `"kind"` in `snake_case`:
+
+| `kind` | Fields | Notes |
+| --- | --- | --- |
+| `configure` | `profile_name: string`, `attach: bool`, `speed: UsbSpeed`, `disconnect_policy: DisconnectPolicy`, `num_configs: u32`, `num_rules: u32` | Compact profile metadata instead of raw profile JSON |
+| `update_buffer` | `buffer_id: string`, `data: HexBytes`, `data_len: u32`, `truncated: bool` | Payload obeys `MAX_TAP_PAYLOAD_BYTES` and filter limits |
+| `endpoint` | `ep_addr: u8` | Used by `ep_set_halt`, `ep_clear_halt`, and `ep_set_wedge` |
+| `none` | none | Used by `attach` and `detach` |
+
+### `TapPayload` Variants
+
+| `kind` | Category | `ep_addr` Filter Value | Fields |
+| --- | --- | --- | --- |
+| `bus` | `bus` | `null` | `event: BusEvent` |
+| `ep0_setup` | `ep0` | `setup.bm_request_type & 0x80` | `tx_id: u64`, `setup: SetupPacket`, `source: Ep0Source`, `action: Ep0SetupAction` |
+| `ep0_forwarded` | `ep0` | `setup.bm_request_type & 0x80` | `tx_id: u64`, `request_id: u32`, `expect_reply: bool`, `timeout_ms: u32`, `setup: SetupPacket`, `data: HexBytes`, `data_len: u32`, `truncated: bool` |
+| `ep0_reply` | `ep0` | `ep_addr` (`0x80` for `in_data`, `setup.bm_request_type & 0x80` if correlated, else `null`) | `tx_id: u64 \| null`, `request_id: u32`, `ep_addr: u8 \| null`, `action: Ep0ReplyKind`, `zero: bool`, `data: HexBytes`, `data_len: u32`, `truncated: bool`, `accepted: bool`, `error: string \| null` |
+| `ep0_complete` | `ep0` | `setup.bm_request_type & 0x80` | `tx_id: u64`, `setup: SetupPacket`, `outcome: Ep0Outcome`, `zero: bool`, `data: HexBytes`, `data_len: u32`, `truncated: bool`, `error: string \| null` |
+| `ep_in_submit` | `ep_in` | `ep_addr` | `ep_addr: u8`, `request_id: u32`, `zero: bool`, `data: HexBytes`, `data_len: u32`, `truncated: bool` |
+| `ep_in_complete` | `ep_in` | `ep_addr` | `ep_addr: u8`, `request_id: u32`, `ok: bool`, `bytes_written: u32`, `error: string \| null` |
+| `ep_out_data` | `ep_out` | `ep_addr` | `ep_addr: u8`, `data: HexBytes`, `data_len: u32`, `truncated: bool` |
+| `command` | `control` | `detail.ep_addr` when `detail.kind` is `endpoint`, else `null` | `command: string`, `request_id: u32 \| null`, `detail: CommandTapDetail` |
+| `command_result` | `control` | `ep_addr` | `command: string`, `request_id: u32 \| null`, `ep_addr: u8 \| null`, `ok: bool`, `error_code: ErrorCode \| null`, `message: string \| null`, `warnings: string[]` |
+| `dropped` | always delivered | `null` | `count: u64` |
+
+Emission notes:
+
+- `command` and `command_result` cover the 7 state-mutating commands: `configure`, `attach`, `detach`, `update_buffer`, `ep_set_halt`, `ep_clear_halt`, and `ep_set_wedge`. `list_udcs`, `get_status`, `hello`, and internal startup attach are excluded.
+- `bus` events emit even when no controller is attached or when `lane1` is congested. `buffer_written` obeys payload limits and preserves `truncated: true` when the 256-byte preview truncated it.
+- Overwritten or discarded deferred `SETUP` packets emit `ep0_setup` with `source: "unrouted"` and `action: "deferred_dropped"`, paired with `ep0_complete` having `outcome: "stale"`.
+- `ep_in_complete` covers pre-queue rejections, command-queue-full rejections, completed writes, reset or disconnect cancellations, `SET_CONFIGURATION` or `SET_INTERFACE` cancellations, host or client halt and wedge cancellations, and explicit `detach` cancellations (`"cancelled by detach"`).
+
+### Overflow (`dropped`) Semantics
+
+Each tap subscriber reads from a bounded queue so slow observers never stall USB workers, the controller, or other subscribers. See [internals.md](internals.md#tap-hub-and-subscriber-queues) for queue bounds and memory limits.
+
+- When a subscriber's queue is full, newly matching records are discarded and counted for that subscriber.
+- The resulting `dropped` record carries `seq: 0` and never consumes the daemon's global `seq` counter.
+- When a later record is accepted, the `dropped` record is delivered immediately before it and reuses that record's `ts_unix_ms` and `mono_us` so `mono_us` stays monotonic.
+- When the queue drains with trailing drops pending, the `dropped` record is delivered at the tail using current timestamps.
+
+### NDJSON Example
+
+The 3 lines below show a `GET_DESCRIPTOR` setup, a per-subscriber gap notice for 12 dropped records (`seq` 42 through 53), and the matching completion reusing the completion's timestamps:
+
+```json
+{"type":"tap","record":{"seq":41,"ts_unix_ms":1766338700120,"mono_us":4512000,"kind":"ep0_setup","tx_id":7,"setup":{"bm_request_type":128,"b_request":6,"w_value":256,"w_index":0,"w_length":18},"source":"builtin","action":"write_in"}}
+{"type":"tap","record":{"seq":0,"ts_unix_ms":1766338700121,"mono_us":4513200,"kind":"dropped","count":12}}
+{"type":"tap","record":{"seq":54,"ts_unix_ms":1766338700121,"mono_us":4513200,"kind":"ep0_complete","tx_id":7,"setup":{"bm_request_type":128,"b_request":6,"w_value":256,"w_index":0,"w_length":18},"outcome":"written","zero":false,"data":"120100020000004066610100000101020001","data_len":18,"truncated":false,"error":null}}
+```

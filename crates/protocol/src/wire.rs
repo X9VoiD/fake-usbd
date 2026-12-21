@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use crate::hex_bytes::HexBytes;
 use crate::profile::{DeviceProfile, DisconnectPolicy};
+use crate::tap::{ObserveFilter, TapRecord};
 use crate::usb::{EpTransfer, SetupPacket};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -141,6 +142,8 @@ pub enum ClientMessage {
         token: Option<String>,
         #[serde(default)]
         read_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observe: Option<ObserveFilter>,
     },
     ListUdcs {
         #[serde(default)]
@@ -249,6 +252,9 @@ pub enum ServerMessage {
         code: ErrorCode,
         message: String,
         request_id: Option<u32>,
+    },
+    Tap {
+        record: TapRecord,
     },
 }
 

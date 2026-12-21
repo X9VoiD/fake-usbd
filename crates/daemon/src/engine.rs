@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use fake_usbd_protocol::{
     BinaryFrame, BusEvent, CompiledDescriptors, DeviceProfile, DeviceState, DisconnectPolicy,
-    ErrorCode, FallbackAction, MAX_EP_IN_PAYLOAD_BYTES, MAX_EP_IN_QUEUE_BYTES,
-    MAX_EP_IN_QUEUE_ITEMS, MAX_TOTAL_IN_QUEUE_ITEMS, RECONNECT_SETTLE_MS, ServerMessage,
-    SetupPacket, UsbSpeed,
+    Ep0Outcome, Ep0ReplyKind, Ep0SetupAction, Ep0Source, ErrorCode, FallbackAction,
+    MAX_EP_IN_PAYLOAD_BYTES, MAX_EP_IN_QUEUE_BYTES, MAX_EP_IN_QUEUE_ITEMS,
+    MAX_TAP_PAYLOAD_BYTES, MAX_TOTAL_IN_QUEUE_ITEMS, RECONNECT_SETTLE_MS, ServerMessage,
+    SetupPacket, USB_DIR_IN, UsbSpeed,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, Sleep};
@@ -16,6 +17,7 @@ use tokio::time::{Instant, Sleep};
 use crate::allocator::{self, ResolvedEndpointPlan};
 use crate::backend::{BackendError, EpInfo, GadgetSession, RawUsbEvent, UdcEntry, UsbBackend};
 use crate::router::{self, Ep0Action, RouteDecision, RouterState};
+use crate::tap::{CommandResultTap, ConfigureCommandTap, Ep0CompleteTap, Ep0ReplyTap, TapHub};
 use crate::workers::{
     Ep0Cmd, Ep0Done, Ep0Result, Ep0Worker, EpWorker, EventMsg, EventReader, IN_DONE_CHANNEL_CAP,
     InDone, InWriteJob, OutPacketReceiver, OutRegistry,
@@ -132,6 +134,7 @@ pub struct EngineHandles {
     pub status_rx: watch::Receiver<fake_usbd_protocol::DaemonStatus>,
     pub controller_sem: Arc<Semaphore>,
     pub out_rx: OutPacketReceiver,
+    pub tap: TapHub,
     next_controller_id: Arc<AtomicU64>,
 }
 
@@ -157,6 +160,7 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
     let out_registry = OutRegistry::new();
     let out_rx = out_registry.receiver();
     let controller_sem = Arc::new(Semaphore::new(1));
+    let tap = TapHub::new();
     let backend = Arc::clone(&config.backend);
 
     let (state, initial_status) = match config.startup_profile {
@@ -202,6 +206,7 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
         urgent_rx,
         status_tx,
         out_registry,
+        tap: tap.clone(),
         state,
         active_session: None,
         lifecycle_op: None,
@@ -212,6 +217,8 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
         pending_shutdown: None,
         ep0_state: Ep0State::Idle,
         setup_gen: 0,
+        next_ep0_tx_id: 1,
+        active_ep0_trace: None,
         next_ep0_req_id: 1,
         pending_forward: None,
         pending_ep0_commit: None,
@@ -231,6 +238,7 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
         status_rx,
         controller_sem,
         out_rx,
+        tap,
         next_controller_id: Arc::new(AtomicU64::new(1)),
     };
 
@@ -309,6 +317,14 @@ struct PendingForward {
     setup: SetupPacket,
     fallback: FallbackAction,
     deadline: Instant,
+}
+
+struct ActiveEp0Trace {
+    tx_id: u64,
+    setup_gen: u64,
+    setup: SetupPacket,
+    zero: bool,
+    in_data: Option<Arc<[u8]>>,
 }
 
 enum PendingEp0Commit {
@@ -486,6 +502,7 @@ struct Engine {
     urgent_rx: mpsc::Receiver<UrgentCmd>,
     status_tx: watch::Sender<fake_usbd_protocol::DaemonStatus>,
     out_registry: OutRegistry,
+    tap: TapHub,
     state: EngineState,
     active_session: Option<ActiveSession>,
     lifecycle_op: Option<LifecycleOp>,
@@ -496,6 +513,8 @@ struct Engine {
     pending_shutdown: Option<oneshot::Sender<()>>,
     ep0_state: Ep0State,
     setup_gen: u64,
+    next_ep0_tx_id: u64,
+    active_ep0_trace: Option<ActiveEp0Trace>,
     next_ep0_req_id: u32,
     pending_forward: Option<PendingForward>,
     pending_ep0_commit: Option<PendingEp0Commit>,
@@ -538,7 +557,20 @@ impl Engine {
                 cancel_attach: true, ..
             }) = self.lifecycle_op.as_ref()
             {
-                let _ = self.lifecycle_op.take();
+                let Some(LifecycleOp::SettleBeforeOpen {
+                    request_id,
+                    config_warnings,
+                    ..
+                }) = self.lifecycle_op.take()
+                else {
+                    unreachable!("checked SettleBeforeOpen");
+                };
+                let command = if config_warnings.is_some() {
+                    "configure"
+                } else {
+                    "attach"
+                };
+                self.emit_cmd_err(command, request_id, None, None, self.cancel_reason());
                 self.state.device_state = DeviceState::Configured;
                 self.disconnected_holding_permit = None;
                 self.publish_status();
@@ -594,8 +626,10 @@ impl Engine {
                     }
                 }
                 Step::Urgent(None) => {
+                    self.drain_in_done_events();
+                    self.clear_ep0_tracking();
                     if let Some(session) = self.active_session.take() {
-                        let _ = spawn_teardown(session, &self.out_registry).await;
+                        let _ = spawn_teardown(session, &self.out_registry, &self.tap).await;
                     }
                     return;
                 }
@@ -621,8 +655,10 @@ impl Engine {
                 Step::Event(None) => {}
                 Step::Cmd(Some(cmd)) => self.handle_cmd(cmd),
                 Step::Cmd(None) => {
+                    self.drain_in_done_events();
+                    self.clear_ep0_tracking();
                     if let Some(session) = self.active_session.take() {
-                        let _ = spawn_teardown(session, &self.out_registry).await;
+                        let _ = spawn_teardown(session, &self.out_registry, &self.tap).await;
                     }
                     return;
                 }
@@ -650,6 +686,115 @@ impl Engine {
             self.setup_gen = 1;
         }
         self.setup_gen
+    }
+
+    fn next_ep0_tx_id(&mut self) -> u64 {
+        let id = self.next_ep0_tx_id;
+        self.next_ep0_tx_id = self.next_ep0_tx_id.wrapping_add(1);
+        if self.next_ep0_tx_id == 0 {
+            self.next_ep0_tx_id = 1;
+        }
+        id
+    }
+
+    fn cancel_reason(&self) -> &'static str {
+        if self.pending_shutdown.is_some() {
+            "cancelled by daemon shutdown"
+        } else {
+            "cancelled by controller disconnect"
+        }
+    }
+
+    fn emit_cmd_ok(
+        &self,
+        command: &'static str,
+        request_id: Option<u32>,
+        ep_addr: Option<u8>,
+        warnings: Vec<String>,
+    ) {
+        self.tap.emit_command_result(CommandResultTap {
+            command,
+            request_id,
+            ep_addr,
+            ok: true,
+            error_code: None,
+            message: None,
+            warnings,
+        });
+    }
+
+    fn emit_cmd_err(
+        &self,
+        command: &'static str,
+        request_id: Option<u32>,
+        ep_addr: Option<u8>,
+        error_code: Option<ErrorCode>,
+        message: impl Into<String>,
+    ) {
+        self.tap.emit_command_result(CommandResultTap {
+            command,
+            request_id,
+            ep_addr,
+            ok: false,
+            error_code,
+            message: Some(message.into()),
+            warnings: Vec::new(),
+        });
+    }
+
+    fn emit_deferred_dropped(&mut self, setup: SetupPacket) {
+        if !self.tap.has_subscribers() {
+            return;
+        }
+        let tx_id = self.next_ep0_tx_id();
+        self.tap.emit_ep0_setup(
+            tx_id,
+            setup,
+            Ep0Source::Unrouted,
+            Ep0SetupAction::DeferredDropped,
+        );
+        self.tap.emit_ep0_complete(Ep0CompleteTap {
+            tx_id,
+            setup,
+            outcome: Ep0Outcome::Stale,
+            zero: false,
+            in_data: None,
+            kept_len: 0,
+            data_len: 0,
+            truncated: false,
+            error: Some("deferred SETUP dropped".to_owned()),
+        });
+    }
+
+    fn close_active_ep0_trace(&mut self, outcome: Ep0Outcome, error: Option<&str>) {
+        if let Some(trace) = self.active_ep0_trace.take() {
+            self.tap.emit_ep0_complete(Ep0CompleteTap {
+                tx_id: trace.tx_id,
+                setup: trace.setup,
+                outcome,
+                zero: false,
+                in_data: None,
+                kept_len: 0,
+                data_len: 0,
+                truncated: false,
+                error: error.map(str::to_owned),
+            });
+        }
+    }
+
+    fn emit_ep0_fallback_setup(&self, setup_gen: u64, setup: SetupPacket, action: &Ep0Action) {
+        if let Some(trace) = self
+            .active_ep0_trace
+            .as_ref()
+            .filter(|t| t.setup_gen == setup_gen)
+        {
+            self.tap.emit_ep0_setup(
+                trace.tx_id,
+                setup,
+                Ep0Source::Fallback,
+                ep0_setup_action_for_ep0_action(action),
+            );
+        }
     }
 
     fn next_ep0_request_id(&mut self) -> u32 {
@@ -695,7 +840,17 @@ impl Engine {
         });
     }
 
+    fn send_bus_event(&mut self, event: BusEvent) {
+        if self.tap.has_subscribers() {
+            self.tap.emit_bus(&event);
+        }
+        self.send_json(ServerMessage::UsbEvent { event });
+    }
+
     fn send_buffer_written(&mut self, event: BusEvent) {
+        if self.tap.has_subscribers() {
+            self.tap.emit_bus(&event);
+        }
         let Some(ctrl) = self.active_controller.as_ref() else {
             return;
         };
@@ -889,6 +1044,13 @@ impl Engine {
     }
 
     fn handle_cmd(&mut self, cmd: EngineCmd) {
+        if let Some(controller_id) = cmd_controller_id(&cmd)
+            && self.active_controller_id() != Some(controller_id)
+        {
+            return;
+        }
+        let _ = emit_cmd_tap(&self.tap, &cmd);
+
         match cmd {
             EngineCmd::StartupAttach { reply } => {
                 let Some(loaded) = self.state.loaded_profile.as_ref() else {
@@ -909,13 +1071,7 @@ impl Engine {
                     reply_rx,
                 });
             }
-            EngineCmd::ListUdcs {
-                controller_id,
-                request_id,
-            } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
+            EngineCmd::ListUdcs { request_id, .. } => {
                 let Some(tx) = self
                     .active_controller
                     .as_ref()
@@ -936,37 +1092,34 @@ impl Engine {
                     let _ = tx.try_send(Lane1Item::Json(msg));
                 });
             }
-            EngineCmd::GetStatus {
-                controller_id,
-                request_id,
-            } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
+            EngineCmd::GetStatus { request_id, .. } => {
                 let status = self.state.snapshot();
                 self.send_json(ServerMessage::Status { request_id, status });
             }
             EngineCmd::Configure {
-                controller_id,
                 request_id,
                 profile,
                 attach,
+                ..
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
                 if self.lifecycle_op.is_some() {
-                    self.send_error(
-                        ErrorCode::Busy,
-                        "lifecycle operation in progress",
-                        request_id,
-                    );
+                    let msg = "lifecycle operation in progress";
+                    self.emit_cmd_err("configure", request_id, None, Some(ErrorCode::Busy), msg);
+                    self.send_error(ErrorCode::Busy, msg, request_id);
                     return;
                 }
                 let compiled_res = match profile.validate_and_compile() {
                     Ok(res) => res,
                     Err(err) => {
-                        self.send_error(ErrorCode::InvalidProfile, err.to_string(), request_id);
+                        let msg = err.to_string();
+                        self.emit_cmd_err(
+                            "configure",
+                            request_id,
+                            None,
+                            Some(ErrorCode::InvalidProfile),
+                            msg.clone(),
+                        );
+                        self.send_error(ErrorCode::InvalidProfile, msg, request_id);
                         return;
                     }
                 };
@@ -1002,48 +1155,59 @@ impl Engine {
                     self.state.status_error = None;
                     self.state.device_state = DeviceState::Configured;
                     self.publish_status();
+                    self.emit_cmd_ok("configure", request_id, None, warnings.clone());
                     self.send_json(ServerMessage::Configured {
                         request_id,
                         warnings,
                     });
                 }
             }
-            EngineCmd::Attach {
-                controller_id,
-                request_id,
-            } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
+            EngineCmd::Attach { request_id, .. } => {
                 if self.lifecycle_op.is_some() {
-                    self.send_error(
-                        ErrorCode::Busy,
-                        "lifecycle operation in progress",
-                        request_id,
-                    );
+                    let msg = "lifecycle operation in progress";
+                    self.emit_cmd_err("attach", request_id, None, Some(ErrorCode::Busy), msg);
+                    self.send_error(ErrorCode::Busy, msg, request_id);
                     return;
                 }
                 match self.state.device_state {
                     DeviceState::Idle => {
-                        self.send_error(ErrorCode::NotConfigured, "no profile loaded", request_id);
+                        let msg = "no profile loaded";
+                        self.emit_cmd_err(
+                            "attach",
+                            request_id,
+                            None,
+                            Some(ErrorCode::NotConfigured),
+                            msg,
+                        );
+                        self.send_error(ErrorCode::NotConfigured, msg, request_id);
                     }
                     DeviceState::Attached | DeviceState::Suspended => {
-                        self.send_error(ErrorCode::InvalidRequest, "already attached", request_id);
+                        let msg = "already attached";
+                        self.emit_cmd_err(
+                            "attach",
+                            request_id,
+                            None,
+                            Some(ErrorCode::InvalidRequest),
+                            msg,
+                        );
+                        self.send_error(ErrorCode::InvalidRequest, msg, request_id);
                     }
                     DeviceState::Attaching | DeviceState::Detaching => {
-                        self.send_error(
-                            ErrorCode::Busy,
-                            "lifecycle operation in progress",
-                            request_id,
-                        );
+                        let msg = "lifecycle operation in progress";
+                        self.emit_cmd_err("attach", request_id, None, Some(ErrorCode::Busy), msg);
+                        self.send_error(ErrorCode::Busy, msg, request_id);
                     }
                     DeviceState::Configured => {
                         let Some(loaded) = self.state.loaded_profile.as_ref() else {
-                            self.send_error(
-                                ErrorCode::NotConfigured,
-                                "no profile loaded",
+                            let msg = "no profile loaded";
+                            self.emit_cmd_err(
+                                "attach",
                                 request_id,
+                                None,
+                                Some(ErrorCode::NotConfigured),
+                                msg,
                             );
+                            self.send_error(ErrorCode::NotConfigured, msg, request_id);
                             return;
                         };
                         self.state.status_error = None;
@@ -1059,31 +1223,22 @@ impl Engine {
                     }
                 }
             }
-            EngineCmd::Detach {
-                controller_id,
-                request_id,
-            } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
+            EngineCmd::Detach { request_id, .. } => {
                 if self.lifecycle_op.is_some() {
-                    self.send_error(
-                        ErrorCode::Busy,
-                        "lifecycle operation in progress",
-                        request_id,
-                    );
+                    let msg = "lifecycle operation in progress";
+                    self.emit_cmd_err("detach", request_id, None, Some(ErrorCode::Busy), msg);
+                    self.send_error(ErrorCode::Busy, msg, request_id);
                     return;
                 }
                 match self.state.device_state {
                     DeviceState::Idle | DeviceState::Configured => {
+                        self.emit_cmd_ok("detach", request_id, None, Vec::new());
                         self.send_ack(request_id, "detach");
                     }
                     DeviceState::Attaching | DeviceState::Detaching => {
-                        self.send_error(
-                            ErrorCode::Busy,
-                            "lifecycle operation in progress",
-                            request_id,
-                        );
+                        let msg = "lifecycle operation in progress";
+                        self.emit_cmd_err("detach", request_id, None, Some(ErrorCode::Busy), msg);
+                        self.send_error(ErrorCode::Busy, msg, request_id);
                     }
                     DeviceState::Attached | DeviceState::Suspended => {
                         self.start_detach(DetachKind::ExplicitDetach { request_id });
@@ -1091,34 +1246,49 @@ impl Engine {
                 }
             }
             EngineCmd::UpdateBuffer {
-                controller_id,
                 request_id,
                 buffer_id,
                 data,
+                ..
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
                 if self.lifecycle_op.is_some() {
-                    self.send_error(
-                        ErrorCode::Busy,
-                        "lifecycle operation in progress",
+                    let msg = "lifecycle operation in progress";
+                    self.emit_cmd_err(
+                        "update_buffer",
                         request_id,
+                        None,
+                        Some(ErrorCode::Busy),
+                        msg,
                     );
+                    self.send_error(ErrorCode::Busy, msg, request_id);
                     return;
                 }
                 if self.state.device_state == DeviceState::Idle {
-                    self.send_error(ErrorCode::NotConfigured, "no profile loaded", request_id);
+                    let msg = "no profile loaded";
+                    self.emit_cmd_err(
+                        "update_buffer",
+                        request_id,
+                        None,
+                        Some(ErrorCode::NotConfigured),
+                        msg,
+                    );
+                    self.send_error(ErrorCode::NotConfigured, msg, request_id);
                     return;
                 }
                 match self.state.router.update_buffer(&buffer_id, data) {
-                    Ok(()) => self.send_ack(request_id, "update_buffer"),
+                    Ok(()) => {
+                        self.emit_cmd_ok("update_buffer", request_id, None, Vec::new());
+                        self.send_ack(request_id, "update_buffer");
+                    }
                     Err(code) => {
                         let msg = match code {
                             ErrorCode::UnknownBuffer => format!("unknown buffer '{buffer_id}'"),
-                            ErrorCode::PayloadTooLarge => "buffer payload exceeds 4096 bytes".to_owned(),
+                            ErrorCode::PayloadTooLarge => {
+                                "buffer payload exceeds 4096 bytes".to_owned()
+                            }
                             _ => "failed to update buffer".to_owned(),
                         };
+                        self.emit_cmd_err("update_buffer", request_id, None, Some(code), msg.clone());
                         self.send_error(code, msg, request_id);
                     }
                 }
@@ -1128,30 +1298,36 @@ impl Engine {
                 request_id,
                 ep_addr,
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
-                self.handle_client_ep_control(controller_id, request_id, ep_addr, EpControlKind::SetHalt);
+                self.handle_client_ep_control(
+                    controller_id,
+                    request_id,
+                    ep_addr,
+                    EpControlKind::SetHalt,
+                );
             }
             EngineCmd::EpClearHalt {
                 controller_id,
                 request_id,
                 ep_addr,
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
-                self.handle_client_ep_control(controller_id, request_id, ep_addr, EpControlKind::ClearHalt);
+                self.handle_client_ep_control(
+                    controller_id,
+                    request_id,
+                    ep_addr,
+                    EpControlKind::ClearHalt,
+                );
             }
             EngineCmd::EpSetWedge {
                 controller_id,
                 request_id,
                 ep_addr,
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
-                self.handle_client_ep_control(controller_id, request_id, ep_addr, EpControlKind::SetWedge);
+                self.handle_client_ep_control(
+                    controller_id,
+                    request_id,
+                    ep_addr,
+                    EpControlKind::SetWedge,
+                );
             }
             EngineCmd::EpInData {
                 controller_id,
@@ -1160,9 +1336,6 @@ impl Engine {
                 zero,
                 data,
             } => {
-                if self.active_controller_id() != Some(controller_id) {
-                    return;
-                }
                 self.handle_ep_in_data(controller_id, ep_addr, request_id, zero, data);
             }
         }
@@ -1178,6 +1351,7 @@ impl Engine {
         self.clear_ep0_tracking();
         self.publish_status();
 
+        self.drain_in_done_events();
         let Some(session) = self.active_session.take() else {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(TeardownReport::default());
@@ -1186,7 +1360,7 @@ impl Engine {
         };
 
         self.reset_in_budgets();
-        let reply_rx = spawn_teardown(session, &self.out_registry);
+        let reply_rx = spawn_teardown(session, &self.out_registry, &self.tap);
         self.lifecycle_op = Some(LifecycleOp::Detaching { kind, reply_rx });
     }
 
@@ -1194,8 +1368,11 @@ impl Engine {
         self.ep0_state = Ep0State::Idle;
         self.pending_forward = None;
         self.pending_ep0_commit = None;
-        self.deferred_control = None;
+        if let Some(prev) = self.deferred_control.take() {
+            self.emit_deferred_dropped(prev);
+        }
         self.deferred_control_deadline = None;
+        self.close_active_ep0_trace(Ep0Outcome::Stale, Some("cancelled by detach"));
     }
 
     fn reset_in_budgets(&mut self) {
@@ -1229,6 +1406,13 @@ impl Engine {
     fn fail_drained_in_jobs(&mut self, ep_addr: u8, jobs: Vec<InWriteJob>, reason: &str) {
         for job in jobs {
             self.account_in_complete(ep_addr, job.data.len());
+            self.tap.emit_ep_in_complete(
+                ep_addr,
+                job.request_id,
+                false,
+                0,
+                Some(reason.to_owned()),
+            );
             if self.active_controller_id() == Some(job.controller_id)
                 && !self.is_controller_detached()
             {
@@ -1272,7 +1456,16 @@ impl Engine {
                             self.publish_status();
                         }
                         if !cancel_attach && self.pending_shutdown.is_none() {
+                            self.emit_cmd_err("configure", request_id, None, Some(code), msg.clone());
                             self.send_error(code, msg, request_id);
+                        } else {
+                            self.emit_cmd_err(
+                                "configure",
+                                request_id,
+                                None,
+                                None,
+                                self.cancel_reason(),
+                            );
                         }
                         if cancel_attach {
                             self.disconnected_holding_permit = None;
@@ -1297,6 +1490,13 @@ impl Engine {
                 self.load_profile(*profile, *compiled);
                 self.state.status_error = None;
                 if cancel_attach || self.pending_shutdown.is_some() {
+                    self.emit_cmd_err(
+                        "configure",
+                        request_id,
+                        None,
+                        None,
+                        self.cancel_reason(),
+                    );
                     self.state.device_state = DeviceState::Configured;
                     self.disconnected_holding_permit = None;
                     self.publish_status();
@@ -1325,7 +1525,16 @@ impl Engine {
                         if let Some(reply) = startup_reply {
                             let _ = reply.send(Err((code, msg)));
                         } else if !cancel_attach && self.pending_shutdown.is_none() {
+                            self.emit_cmd_err("attach", request_id, None, Some(code), msg.clone());
                             self.send_error(code, msg, request_id);
+                        } else {
+                            self.emit_cmd_err(
+                                "attach",
+                                request_id,
+                                None,
+                                None,
+                                self.cancel_reason(),
+                            );
                         }
                         if cancel_attach {
                             self.disconnected_holding_permit = None;
@@ -1339,6 +1548,14 @@ impl Engine {
                     self.publish_status();
                     if let Some(reply) = startup_reply {
                         let _ = reply.send(Err((ErrorCode::BackendError, "attach cancelled".to_owned())));
+                    } else {
+                        self.emit_cmd_err(
+                            "attach",
+                            request_id,
+                            None,
+                            None,
+                            self.cancel_reason(),
+                        );
                     }
                     return None;
                 }
@@ -1370,9 +1587,17 @@ impl Engine {
                         if let Some(msg) = leak_msg {
                             self.state.status_error = Some(msg.clone());
                             self.publish_status();
+                            self.emit_cmd_err(
+                                "detach",
+                                request_id,
+                                None,
+                                Some(ErrorCode::BackendError),
+                                msg.clone(),
+                            );
                             self.send_error(ErrorCode::BackendError, msg, request_id);
                         } else {
                             self.publish_status();
+                            self.emit_cmd_ok("detach", request_id, None, Vec::new());
                             self.send_ack(request_id, "detach");
                         }
                         None
@@ -1448,7 +1673,22 @@ impl Engine {
                             self.disconnected_holding_permit = None;
                             self.publish_status();
                             if !cancel_attach && self.pending_shutdown.is_none() {
+                                self.emit_cmd_err(
+                                    "configure",
+                                    request_id,
+                                    None,
+                                    Some(ErrorCode::BackendError),
+                                    msg.clone(),
+                                );
                                 self.send_error(ErrorCode::BackendError, msg, request_id);
+                            } else {
+                                self.emit_cmd_err(
+                                    "configure",
+                                    request_id,
+                                    None,
+                                    None,
+                                    self.cancel_reason(),
+                                );
                             }
                             return None;
                         }
@@ -1457,15 +1697,31 @@ impl Engine {
                             self.state.status_error = None;
                             self.publish_status();
                             if !cancel_attach && self.pending_shutdown.is_none() {
+                                self.emit_cmd_ok("configure", request_id, None, warnings.clone());
                                 self.send_json(ServerMessage::Configured {
                                     request_id,
                                     warnings,
                                 });
+                            } else {
+                                self.emit_cmd_err(
+                                    "configure",
+                                    request_id,
+                                    None,
+                                    None,
+                                    self.cancel_reason(),
+                                );
                             }
                             return None;
                         };
 
                         if cancel_attach || self.pending_shutdown.is_some() {
+                            self.emit_cmd_err(
+                                "configure",
+                                request_id,
+                                None,
+                                None,
+                                self.cancel_reason(),
+                            );
                             self.state.status_error = None;
                             self.disconnected_holding_permit = None;
                             self.publish_status();
@@ -1501,6 +1757,12 @@ impl Engine {
                 LifecycleReady::Settled,
             ) => {
                 if cancel_attach || self.pending_shutdown.is_some() {
+                    let command = if config_warnings.is_some() {
+                        "configure"
+                    } else {
+                        "attach"
+                    };
+                    self.emit_cmd_err(command, request_id, None, None, self.cancel_reason());
                     self.state.device_state = DeviceState::Configured;
                     self.disconnected_holding_permit = None;
                     self.publish_status();
@@ -1530,8 +1792,24 @@ impl Engine {
                         self.publish_status();
                         if let Some(reply) = startup_reply {
                             let _ = reply.send(Err((code, msg)));
-                        } else if !cancel_attach && self.pending_shutdown.is_none() {
-                            self.send_error(code, msg, request_id);
+                        } else {
+                            let command = if config_warnings.is_some() {
+                                "configure"
+                            } else {
+                                "attach"
+                            };
+                            if !cancel_attach && self.pending_shutdown.is_none() {
+                                self.emit_cmd_err(command, request_id, None, Some(code), msg.clone());
+                                self.send_error(code, msg, request_id);
+                            } else {
+                                self.emit_cmd_err(
+                                    command,
+                                    request_id,
+                                    None,
+                                    None,
+                                    self.cancel_reason(),
+                                );
+                            }
                         }
                         return None;
                     }
@@ -1557,6 +1835,13 @@ impl Engine {
                             ErrorCode::BackendError,
                             "attach cancelled".to_owned(),
                         )));
+                    } else {
+                        let command = if config_warnings.is_some() {
+                            "configure"
+                        } else {
+                            "attach"
+                        };
+                        self.emit_cmd_err(command, request_id, None, None, self.cancel_reason());
                     }
                     self.start_detach(DetachKind::CancelAttach);
                     return None;
@@ -1584,11 +1869,13 @@ impl Engine {
                 if let Some(reply) = startup_reply {
                     let _ = reply.send(Ok(()));
                 } else if let Some(warnings) = config_warnings {
+                    self.emit_cmd_ok("configure", request_id, None, warnings.clone());
                     self.send_json(ServerMessage::Configured {
                         request_id,
                         warnings,
                     });
                 } else {
+                    self.emit_cmd_ok("attach", request_id, None, Vec::new());
                     self.send_ack(request_id, "attach");
                 }
                 None
@@ -1629,7 +1916,9 @@ impl Engine {
             &msg,
             EventMsg::Fatal(_) | EventMsg::Event(RawUsbEvent::Reset | RawUsbEvent::Disconnect)
         ) {
-            self.deferred_control = None;
+            if let Some(prev) = self.deferred_control.take() {
+                self.emit_deferred_dropped(prev);
+            }
             self.deferred_control_deadline = None;
         }
 
@@ -1665,9 +1954,7 @@ impl Engine {
                         self.state.router.set_resolved(Some(resolved));
                         let resolved_endpoints = self.state.router.snapshot_endpoints();
                         self.publish_status();
-                        self.send_json(ServerMessage::UsbEvent {
-                            event: BusEvent::Connect { resolved_endpoints },
-                        });
+                        self.send_bus_event(BusEvent::Connect { resolved_endpoints });
                     }
                     Err(err) => {
                         let message = err.to_string();
@@ -1683,18 +1970,14 @@ impl Engine {
                     self.state.device_state = DeviceState::Suspended;
                     self.publish_status();
                 }
-                self.send_json(ServerMessage::UsbEvent {
-                    event: BusEvent::Suspend,
-                });
+                self.send_bus_event(BusEvent::Suspend);
             }
             RawUsbEvent::Resume => {
                 if self.state.device_state == DeviceState::Suspended {
                     self.state.device_state = DeviceState::Attached;
                     self.publish_status();
                 }
-                self.send_json(ServerMessage::UsbEvent {
-                    event: BusEvent::Resume,
-                });
+                self.send_bus_event(BusEvent::Resume);
             }
             RawUsbEvent::Reset => {
                 self.handle_reset_or_disconnect(true);
@@ -1713,7 +1996,9 @@ impl Engine {
     }
 
     fn handle_reset_or_disconnect(&mut self, is_reset: bool) {
-        self.deferred_control = None;
+        if let Some(prev) = self.deferred_control.take() {
+            self.emit_deferred_dropped(prev);
+        }
         self.deferred_control_deadline = None;
         self.pending_forward = None;
         self.pending_ep0_commit = None;
@@ -1738,6 +2023,14 @@ impl Engine {
                         is_cleanup: true,
                     }
                 } else {
+                    let reason = if is_reset { "reset" } else { "disconnect" };
+                    if self
+                        .active_ep0_trace
+                        .as_ref()
+                        .is_some_and(|t| t.setup_gen == setup_gen)
+                    {
+                        self.close_active_ep0_trace(Ep0Outcome::Stale, Some(reason));
+                    }
                     Ep0State::Idle
                 };
             }
@@ -1799,13 +2092,16 @@ impl Engine {
         match self.ep0_state {
             Ep0State::InFlight { .. } => {
                 // Keep event_rx readable so Reset/Disconnect preempt immediately.
-                self.deferred_control = Some(setup);
+                if let Some(prev) = self.deferred_control.replace(setup) {
+                    self.emit_deferred_dropped(prev);
+                }
                 self.deferred_control_deadline = Some(Instant::now() + DEFERRED_CONTROL_TIMEOUT);
             }
             Ep0State::Idle | Ep0State::AwaitingDecision(_) => {
                 // Superseding Control drops any pending Forward without calling ep0_*.
                 self.pending_forward = None;
                 self.pending_ep0_commit = None;
+                self.close_active_ep0_trace(Ep0Outcome::Stale, Some("superseded by new SETUP"));
                 self.dispatch_control(setup);
             }
         }
@@ -1818,15 +2114,33 @@ impl Engine {
         };
         // Mark the timed-out in-flight op superseded; late completion is discarded by gen check.
         self.pending_ep0_commit = None;
+        self.close_active_ep0_trace(
+            Ep0Outcome::Stale,
+            Some("superseded by deferred SETUP timeout"),
+        );
         self.ep0_state = Ep0State::Idle;
         self.dispatch_control(next_setup);
     }
 
     fn dispatch_control(&mut self, setup: SetupPacket) {
         let setup_gen = self.next_setup_gen();
+        let tx_id = self.next_ep0_tx_id();
         self.ep0_state = Ep0State::AwaitingDecision(setup_gen);
 
-        let decision = router::decide(setup, &self.state.router);
+        let (decision, source) = router::decide_with_source(setup, &self.state.router);
+        self.tap.emit_ep0_setup(
+            tx_id,
+            setup,
+            source,
+            ep0_setup_action_for_decision(&decision),
+        );
+        self.active_ep0_trace = Some(ActiveEp0Trace {
+            tx_id,
+            setup_gen,
+            setup,
+            zero: false,
+            in_data: None,
+        });
         match decision {
             RouteDecision::Ep0(action) => self.execute_ep0_action(setup_gen, setup, action),
             RouteDecision::SetConfiguration { value } => {
@@ -1909,6 +2223,7 @@ impl Engine {
                         &fallback,
                         self.state.router.ep0_max_packet_size(),
                     );
+                    self.emit_ep0_fallback_setup(setup_gen, setup, &fb);
                     self.execute_ep0_action(setup_gen, setup, fb);
                     return;
                 }
@@ -1934,8 +2249,23 @@ impl Engine {
                                 &fallback,
                                 self.state.router.ep0_max_packet_size(),
                             );
+                            self.emit_ep0_fallback_setup(setup_gen, setup, &fb);
                             self.execute_ep0_action(setup_gen, setup, fb);
                             return;
+                        }
+                        if let Some(trace) = self
+                            .active_ep0_trace
+                            .as_ref()
+                            .filter(|t| t.setup_gen == setup_gen)
+                        {
+                            self.tap.emit_ep0_forwarded(
+                                trace.tx_id,
+                                request_id,
+                                true,
+                                timeout_ms,
+                                setup,
+                                &[],
+                            );
                         }
                         self.pending_forward = Some(PendingForward {
                             request_id,
@@ -1952,6 +2282,7 @@ impl Engine {
                             &fallback,
                             self.state.router.ep0_max_packet_size(),
                         );
+                        self.emit_ep0_fallback_setup(setup_gen, setup, &fb);
                         self.execute_ep0_action(setup_gen, setup, fb);
                     }
                 }
@@ -1963,9 +2294,28 @@ impl Engine {
         let setup_gen = cmd.setup_gen();
         let is_cleanup = cmd.is_cleanup();
         let Some(session) = self.active_session.as_ref() else {
+            if !is_cleanup
+                && self
+                    .active_ep0_trace
+                    .as_ref()
+                    .is_some_and(|t| t.setup_gen == setup_gen)
+            {
+                self.close_active_ep0_trace(Ep0Outcome::Error, Some("no active session"));
+            }
             self.ep0_state = Ep0State::Idle;
             return;
         };
+        if self.tap.has_subscribers()
+            && let Ep0Cmd::WriteIn { data, zero, .. } = &cmd
+            && let Some(trace) = self
+                .active_ep0_trace
+                .as_mut()
+                .filter(|t| t.setup_gen == setup_gen)
+        {
+            trace.zero = *zero;
+            let clamped = data.len().min(MAX_TAP_PAYLOAD_BYTES);
+            trace.in_data = Some(Arc::<[u8]>::from(&data[..clamped]));
+        }
         match session.ep0_worker.submit(cmd) {
             Ok(()) => {
                 self.ep0_state = Ep0State::InFlight {
@@ -1979,6 +2329,16 @@ impl Engine {
                     setup_gen = cmd.setup_gen(),
                     "ep0_worker slot still occupied; dropping command"
                 );
+                if self
+                    .active_ep0_trace
+                    .as_ref()
+                    .is_some_and(|t| t.setup_gen == setup_gen)
+                {
+                    self.close_active_ep0_trace(
+                        Ep0Outcome::Error,
+                        Some("ep0_worker slot still occupied"),
+                    );
+                }
                 self.pending_ep0_commit = None;
                 self.ep0_state = Ep0State::Idle;
             }
@@ -1999,6 +2359,88 @@ impl Engine {
         }
 
         self.ep0_state = Ep0State::Idle;
+        let matched_trace = self
+            .active_ep0_trace
+            .take_if(|t| t.setup_gen == done.setup_gen);
+        let ep0_tx_id = matched_trace.as_ref().map(|t| t.tx_id);
+
+        if let Some(trace) = matched_trace {
+            match &done.result {
+                Ep0Result::Written(written) => {
+                    let outcome = if stale {
+                        Ep0Outcome::Stale
+                    } else {
+                        Ep0Outcome::Written
+                    };
+                    let kept_len = trace
+                        .in_data
+                        .as_ref()
+                        .map_or(0, |arc| (*written).min(arc.len()));
+                    self.tap.emit_ep0_complete(Ep0CompleteTap {
+                        tx_id: trace.tx_id,
+                        setup: trace.setup,
+                        outcome,
+                        zero: trace.zero,
+                        in_data: trace.in_data,
+                        kept_len,
+                        data_len: (*written).min(u32::MAX as usize) as u32,
+                        truncated: kept_len < *written,
+                        error: stale.then(|| "stale".to_owned()),
+                    });
+                }
+                Ep0Result::Read(bytes) => {
+                    let outcome = if stale {
+                        Ep0Outcome::Stale
+                    } else {
+                        Ep0Outcome::Read
+                    };
+                    self.tap.emit_ep0_complete_read(
+                        trace.tx_id,
+                        trace.setup,
+                        outcome,
+                        bytes,
+                        stale.then(|| "stale".to_owned()),
+                    );
+                }
+                Ep0Result::Stalled => {
+                    let outcome = if stale {
+                        Ep0Outcome::Stale
+                    } else {
+                        Ep0Outcome::Stalled
+                    };
+                    self.tap.emit_ep0_complete(Ep0CompleteTap {
+                        tx_id: trace.tx_id,
+                        setup: trace.setup,
+                        outcome,
+                        zero: false,
+                        in_data: None,
+                        kept_len: 0,
+                        data_len: 0,
+                        truncated: false,
+                        error: stale.then(|| "stale".to_owned()),
+                    });
+                }
+                Ep0Result::Error(err) => {
+                    let outcome = if stale {
+                        Ep0Outcome::Stale
+                    } else {
+                        Ep0Outcome::Error
+                    };
+                    self.tap.emit_ep0_complete(Ep0CompleteTap {
+                        tx_id: trace.tx_id,
+                        setup: trace.setup,
+                        outcome,
+                        zero: false,
+                        in_data: None,
+                        kept_len: 0,
+                        data_len: 0,
+                        truncated: false,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
         let commit = self
             .pending_ep0_commit
             .take()
@@ -2052,7 +2494,25 @@ impl Engine {
                             out_data: bytes,
                         };
                         if let Ok(encoded) = frame.encode() {
-                            self.send_lane1(Lane1Item::Binary(encoded));
+                            let sent = self
+                                .active_controller
+                                .as_ref()
+                                .and_then(|c| c.lane1_tx.as_ref())
+                                .is_some_and(|tx| tx.try_send(Lane1Item::Binary(encoded)).is_ok());
+                            if !sent {
+                                self.evict_controller("outbound Lane 1 queue overflow");
+                            } else if let (Some(tx_id), BinaryFrame::Ep0Request { out_data, .. }) =
+                                (ep0_tx_id, &frame)
+                            {
+                                self.tap.emit_ep0_forwarded(
+                                    tx_id,
+                                    request_id,
+                                    false,
+                                    0,
+                                    setup,
+                                    out_data,
+                                );
+                            }
                         }
                     }
                 }
@@ -2102,44 +2562,96 @@ impl Engine {
             &pending.fallback,
             self.state.router.ep0_max_packet_size(),
         );
+        self.emit_ep0_fallback_setup(pending.setup_gen, pending.setup, &fb);
         self.execute_ep0_action(pending.setup_gen, pending.setup, fb);
     }
 
     fn handle_ep0_response(&mut self, request_id: u32, action: fake_usbd_protocol::Ep0ReplyAction) {
+        let reply_kind = match action {
+            fake_usbd_protocol::Ep0ReplyAction::Ack => Ep0ReplyKind::Ack,
+            fake_usbd_protocol::Ep0ReplyAction::Stall => Ep0ReplyKind::Stall,
+        };
         let Some(pending) = self.pending_forward.as_ref() else {
-            self.send_error(
-                ErrorCode::UnknownRequest,
-                "unknown or expired EP0 request_id",
-                Some(request_id),
-            );
+            let msg = "unknown or expired EP0 request_id";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id: None,
+                request_id,
+                ep_addr: None,
+                action: reply_kind,
+                zero: false,
+                data: &[],
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::UnknownRequest, msg, Some(request_id));
             return;
         };
         if pending.request_id != request_id {
-            self.send_error(
-                ErrorCode::UnknownRequest,
-                "unknown or expired EP0 request_id",
-                Some(request_id),
-            );
+            let msg = "unknown or expired EP0 request_id";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id: None,
+                request_id,
+                ep_addr: None,
+                action: reply_kind,
+                zero: false,
+                data: &[],
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::UnknownRequest, msg, Some(request_id));
             return;
         }
+        let tx_id = self
+            .active_ep0_trace
+            .as_ref()
+            .filter(|t| t.setup_gen == pending.setup_gen)
+            .map(|t| t.tx_id);
+        let ep_addr = Some(pending.setup.bm_request_type & USB_DIR_IN);
         let is_in_with_data = pending.setup.is_in() && pending.setup.w_length > 0;
         match (is_in_with_data, action) {
             (true, fake_usbd_protocol::Ep0ReplyAction::Ack) => {
                 // Keep Forward pending until a valid reply or timeout.
-                self.send_error(
-                    ErrorCode::InvalidRequest,
-                    "IN EP0 request with wLength > 0 requires Ep0InData or Stall",
-                    Some(request_id),
-                );
+                let msg = "IN EP0 request with wLength > 0 requires Ep0InData or Stall";
+                self.tap.emit_ep0_reply(Ep0ReplyTap {
+                    tx_id,
+                    request_id,
+                    ep_addr,
+                    action: reply_kind,
+                    zero: false,
+                    data: &[],
+                    accepted: false,
+                    error: Some(msg.to_owned()),
+                });
+                self.send_error(ErrorCode::InvalidRequest, msg, Some(request_id));
             }
             (_, fake_usbd_protocol::Ep0ReplyAction::Stall) => {
                 let pending = self.pending_forward.take().expect("checked Some");
+                self.tap.emit_ep0_reply(Ep0ReplyTap {
+                    tx_id,
+                    request_id,
+                    ep_addr,
+                    action: reply_kind,
+                    zero: false,
+                    data: &[],
+                    accepted: true,
+                    error: None,
+                });
                 self.submit_ep0_cmd(Ep0Cmd::Stall {
                     setup_gen: pending.setup_gen,
                 });
             }
             (false, fake_usbd_protocol::Ep0ReplyAction::Ack) => {
                 let pending = self.pending_forward.take().expect("checked Some");
+                self.tap.emit_ep0_reply(Ep0ReplyTap {
+                    tx_id,
+                    request_id,
+                    ep_addr,
+                    action: reply_kind,
+                    zero: false,
+                    data: &[],
+                    accepted: true,
+                    error: None,
+                });
                 self.submit_ep0_cmd(Ep0Cmd::ReadOut {
                     setup_gen: pending.setup_gen,
                     max_len: 0,
@@ -2150,38 +2662,81 @@ impl Engine {
 
     fn handle_ep0_in_data(&mut self, request_id: u32, zero: bool, data: Vec<u8>) {
         let Some(pending) = self.pending_forward.as_ref() else {
-            self.send_error(
-                ErrorCode::UnknownRequest,
-                "unknown or expired EP0 request_id",
-                Some(request_id),
-            );
+            let msg = "unknown or expired EP0 request_id";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id: None,
+                request_id,
+                ep_addr: Some(USB_DIR_IN),
+                action: Ep0ReplyKind::InData,
+                zero,
+                data: &data,
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::UnknownRequest, msg, Some(request_id));
             return;
         };
         if pending.request_id != request_id {
-            self.send_error(
-                ErrorCode::UnknownRequest,
-                "unknown or expired EP0 request_id",
-                Some(request_id),
-            );
+            let msg = "unknown or expired EP0 request_id";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id: None,
+                request_id,
+                ep_addr: Some(USB_DIR_IN),
+                action: Ep0ReplyKind::InData,
+                zero,
+                data: &data,
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::UnknownRequest, msg, Some(request_id));
             return;
         }
+        let tx_id = self
+            .active_ep0_trace
+            .as_ref()
+            .filter(|t| t.setup_gen == pending.setup_gen)
+            .map(|t| t.tx_id);
         if !pending.setup.is_in() || pending.setup.w_length == 0 {
-            self.send_error(
-                ErrorCode::InvalidRequest,
-                "Ep0InData is only valid for IN EP0 requests with wLength > 0",
-                Some(request_id),
-            );
+            let msg = "Ep0InData is only valid for IN EP0 requests with wLength > 0";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id,
+                request_id,
+                ep_addr: Some(USB_DIR_IN),
+                action: Ep0ReplyKind::InData,
+                zero,
+                data: &data,
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::InvalidRequest, msg, Some(request_id));
             return;
         }
         if data.len() > usize::from(pending.setup.w_length) {
-            self.send_error(
-                ErrorCode::InvalidRequest,
-                "Ep0InData length exceeds wLength",
-                Some(request_id),
-            );
+            let msg = "Ep0InData length exceeds wLength";
+            self.tap.emit_ep0_reply(Ep0ReplyTap {
+                tx_id,
+                request_id,
+                ep_addr: Some(USB_DIR_IN),
+                action: Ep0ReplyKind::InData,
+                zero,
+                data: &data,
+                accepted: false,
+                error: Some(msg.to_owned()),
+            });
+            self.send_error(ErrorCode::InvalidRequest, msg, Some(request_id));
             return;
         }
         let pending = self.pending_forward.take().expect("checked Some");
+        self.tap.emit_ep0_reply(Ep0ReplyTap {
+            tx_id,
+            request_id,
+            ep_addr: Some(USB_DIR_IN),
+            action: Ep0ReplyKind::InData,
+            zero,
+            data: &data,
+            accepted: true,
+            error: None,
+        });
         self.submit_ep0_cmd(Ep0Cmd::WriteIn {
             setup_gen: pending.setup_gen,
             data,
@@ -2197,7 +2752,11 @@ impl Engine {
         zero: bool,
         data: Vec<u8>,
     ) {
+        self.tap.emit_ep_in_submit(ep_addr, request_id, zero, &data);
         let reject = |engine: &mut Self, err: &str| {
+            engine
+                .tap
+                .emit_ep_in_complete(ep_addr, request_id, false, 0, Some(err.to_owned()));
             engine.send_json(ServerMessage::EpWriteResult {
                 ep_addr,
                 request_id,
@@ -2270,6 +2829,15 @@ impl Engine {
 
     fn handle_in_done(&mut self, done: InDone) {
         self.account_in_complete(done.ep_addr, done.queued_len);
+        if self.tap.has_subscribers() {
+            self.tap.emit_ep_in_complete(
+                done.ep_addr,
+                done.request_id,
+                done.ok,
+                done.bytes_written,
+                done.error.clone(),
+            );
+        }
         if self.active_controller_id() == Some(done.controller_id) && !self.is_controller_detached()
         {
             self.send_json(ServerMessage::EpWriteResult {
@@ -2295,11 +2863,20 @@ impl Engine {
         let eps_info = active.eps_info.clone();
         let in_done_tx = active.in_done_tx.clone();
         let out_registry = self.out_registry.clone();
+        let tap = self.tap.clone();
         let old_workers = std::mem::take(&mut active.workers);
         out_registry.clear();
 
         let (tx, rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
+            let spawn_ctx = EndpointSpawnCtx {
+                session: &session,
+                eps_info: &eps_info,
+                in_done_tx: &in_done_tx,
+                out_registry: &out_registry,
+                tap: &tap,
+                controller_detached,
+            };
             let mut drained_in_jobs = Vec::new();
             let mut leaked = false;
             for (ep_addr, worker) in old_workers {
@@ -2368,14 +2945,7 @@ impl Engine {
                 .cloned()
                 .collect();
 
-            let enable_res = enable_endpoint_set(
-                &session,
-                &eps_info,
-                &alt0_eps,
-                &in_done_tx,
-                &out_registry,
-                controller_detached,
-            );
+            let enable_res = enable_endpoint_set(&spawn_ctx, &alt0_eps);
 
             match enable_res {
                 Ok((new_workers, hw_names)) => {
@@ -2398,14 +2968,10 @@ impl Engine {
                         }
                         let (restored_workers, restored_hw, restore_to, err_msg, restore_leak) =
                             attempt_restore_config(
-                                &session,
-                                &eps_info,
+                                &spawn_ctx,
                                 resolved,
                                 prev_config,
                                 &prev_alts,
-                                &in_done_tx,
-                                &out_registry,
-                                controller_detached,
                                 cfg_err.to_string(),
                             );
                         let _ = tx.send(SessionOpResult {
@@ -2449,14 +3015,10 @@ impl Engine {
                     }
                     let (restored_workers, restored_hw, restore_to, final_err, restore_leak) =
                         attempt_restore_config(
-                            &session,
-                            &eps_info,
+                            &spawn_ctx,
                             resolved,
                             prev_config,
                             &prev_alts,
-                            &in_done_tx,
-                            &out_registry,
-                            controller_detached,
                             err_msg,
                         );
                     let _ = tx.send(SessionOpResult {
@@ -2530,10 +3092,19 @@ impl Engine {
         let eps_info = active.eps_info.clone();
         let in_done_tx = active.in_done_tx.clone();
         let out_registry = self.out_registry.clone();
+        let tap = self.tap.clone();
         let controller_detached = self.is_controller_detached();
 
         let (tx, rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
+            let spawn_ctx = EndpointSpawnCtx {
+                session: &session,
+                eps_info: &eps_info,
+                in_done_tx: &in_done_tx,
+                out_registry: &out_registry,
+                tap: &tap,
+                controller_detached,
+            };
             let mut drained_in_jobs = Vec::new();
             let mut leaked = false;
 
@@ -2547,14 +3118,7 @@ impl Engine {
                 }
             }
 
-            match enable_endpoint_set(
-                &session,
-                &eps_info,
-                &target_eps,
-                &in_done_tx,
-                &out_registry,
-                controller_detached,
-            ) {
+            match enable_endpoint_set(&spawn_ctx, &target_eps) {
                 Ok((new_iface_workers, hw_names)) => {
                     for (addr, w) in new_iface_workers {
                         all_workers.insert(addr, w);
@@ -2588,15 +3152,8 @@ impl Engine {
                     }
 
                     let restore_res = if let Some(pa) = prev_alt {
-                        enable_endpoint_set(
-                            &session,
-                            &eps_info,
-                            &restore_eps,
-                            &in_done_tx,
-                            &out_registry,
-                            controller_detached,
-                        )
-                        .map(|(w, hw)| (pa, w, hw))
+                        enable_endpoint_set(&spawn_ctx, &restore_eps)
+                            .map(|(w, hw)| (pa, w, hw))
                     } else {
                         Err((BTreeMap::new(), "no previous alt setting".to_owned(), false))
                     };
@@ -2753,37 +3310,62 @@ impl Engine {
         kind: EpControlKind,
     ) {
         if self.lifecycle_op.is_some() {
-            self.send_error(
-                ErrorCode::Busy,
-                "lifecycle operation in progress",
+            let msg = "lifecycle operation in progress";
+            self.emit_cmd_err(
+                kind.command_name(),
                 request_id,
+                Some(ep_addr),
+                Some(ErrorCode::Busy),
+                msg,
             );
+            self.send_error(ErrorCode::Busy, msg, request_id);
             return;
         }
         if !matches!(
             self.state.device_state,
             DeviceState::Attached | DeviceState::Suspended
         ) {
-            self.send_error(ErrorCode::NotAttached, "device not attached", request_id);
+            let msg = "device not attached";
+            self.emit_cmd_err(
+                kind.command_name(),
+                request_id,
+                Some(ep_addr),
+                Some(ErrorCode::NotAttached),
+                msg,
+            );
+            self.send_error(ErrorCode::NotAttached, msg, request_id);
             return;
         }
         if !self.state.router.is_active_endpoint(ep_addr) {
-            self.send_error(
-                ErrorCode::InvalidRequest,
-                format!("endpoint 0x{ep_addr:02x} is unknown, EP0, or inactive"),
+            let msg = format!("endpoint 0x{ep_addr:02x} is unknown, EP0, or inactive");
+            self.emit_cmd_err(
+                kind.command_name(),
                 request_id,
+                Some(ep_addr),
+                Some(ErrorCode::InvalidRequest),
+                msg.clone(),
             );
+            self.send_error(ErrorCode::InvalidRequest, msg, request_id);
             return;
         }
         if matches!(kind, EpControlKind::SetHalt)
             && self.state.router.halted_eps().contains(&ep_addr)
         {
+            self.emit_cmd_ok(kind.command_name(), request_id, Some(ep_addr), Vec::new());
             self.send_ack(request_id, kind.command_name());
             return;
         }
 
         let Some(active) = self.active_session.as_mut() else {
-            self.send_error(ErrorCode::NotAttached, "device not attached", request_id);
+            let msg = "device not attached";
+            self.emit_cmd_err(
+                kind.command_name(),
+                request_id,
+                Some(ep_addr),
+                Some(ErrorCode::NotAttached),
+                msg,
+            );
+            self.send_error(ErrorCode::NotAttached, msg, request_id);
             return;
         };
         let workers = std::mem::take(&mut active.workers);
@@ -2891,7 +3473,7 @@ impl Engine {
                 } else {
                     BusEvent::Disconnect
                 };
-                self.send_json(ServerMessage::UsbEvent { event });
+                self.send_bus_event(event);
                 if leaked {
                     self.start_detach(DetachKind::AutoError {
                         code: ErrorCode::BackendError,
@@ -2927,9 +3509,7 @@ impl Engine {
                         setup_gen,
                         max_len: 0,
                     });
-                    self.send_json(ServerMessage::UsbEvent {
-                        event: BusEvent::SetConfiguration { value },
-                    });
+                    self.send_bus_event(BusEvent::SetConfiguration { value });
                 }
                 if leaked {
                     self.start_detach(DetachKind::AutoError {
@@ -2969,11 +3549,9 @@ impl Engine {
                         setup_gen,
                         max_len: 0,
                     });
-                    self.send_json(ServerMessage::UsbEvent {
-                        event: BusEvent::SetInterface {
-                            interface,
-                            alt_setting,
-                        },
+                    self.send_bus_event(BusEvent::SetInterface {
+                        interface,
+                        alt_setting,
                     });
                 }
                 if leaked {
@@ -3038,13 +3616,23 @@ impl Engine {
                             }
                         }
                         self.publish_status();
+                        self.emit_cmd_ok(kind.command_name(), request_id, Some(ep_addr), Vec::new());
                         if notify_client {
                             self.send_ack(request_id, kind.command_name());
                         }
                     }
                     Err(err) => {
+                        let code = err.to_error_code();
+                        let msg = err.to_string();
+                        self.emit_cmd_err(
+                            kind.command_name(),
+                            request_id,
+                            Some(ep_addr),
+                            Some(code),
+                            msg.clone(),
+                        );
                         if notify_client {
-                            self.send_error(err.to_error_code(), err.to_string(), request_id);
+                            self.send_error(code, msg, request_id);
                         }
                     }
                 }
@@ -3152,9 +3740,133 @@ fn select_udc(
     }
 }
 
+fn cmd_controller_id(cmd: &EngineCmd) -> Option<u64> {
+    match cmd {
+        EngineCmd::ListUdcs { controller_id, .. }
+        | EngineCmd::GetStatus { controller_id, .. }
+        | EngineCmd::Configure { controller_id, .. }
+        | EngineCmd::Attach { controller_id, .. }
+        | EngineCmd::Detach { controller_id, .. }
+        | EngineCmd::UpdateBuffer { controller_id, .. }
+        | EngineCmd::EpSetHalt { controller_id, .. }
+        | EngineCmd::EpClearHalt { controller_id, .. }
+        | EngineCmd::EpSetWedge { controller_id, .. }
+        | EngineCmd::EpInData { controller_id, .. } => Some(*controller_id),
+        EngineCmd::StartupAttach { .. } => None,
+    }
+}
+
+fn emit_cmd_tap(tap: &TapHub, cmd: &EngineCmd) -> Option<(&'static str, Option<u32>, Option<u8>)> {
+    match cmd {
+        EngineCmd::Configure {
+            request_id,
+            profile,
+            attach,
+            ..
+        } => {
+            tap.emit_command_configure(
+                *request_id,
+                ConfigureCommandTap {
+                    profile_name: &profile.name,
+                    attach: *attach,
+                    speed: profile.speed,
+                    disconnect_policy: profile.disconnect_policy,
+                    num_configs: profile.descriptors.configs.len().min(u32::MAX as usize) as u32,
+                    num_rules: profile.control_rules.len().min(u32::MAX as usize) as u32,
+                },
+            );
+            Some(("configure", *request_id, None))
+        }
+        EngineCmd::Attach { request_id, .. } => {
+            tap.emit_command_simple("attach", *request_id);
+            Some(("attach", *request_id, None))
+        }
+        EngineCmd::Detach { request_id, .. } => {
+            tap.emit_command_simple("detach", *request_id);
+            Some(("detach", *request_id, None))
+        }
+        EngineCmd::UpdateBuffer {
+            request_id,
+            buffer_id,
+            data,
+            ..
+        } => {
+            tap.emit_command_update_buffer(*request_id, buffer_id, data);
+            Some(("update_buffer", *request_id, None))
+        }
+        EngineCmd::EpSetHalt {
+            request_id,
+            ep_addr,
+            ..
+        } => {
+            tap.emit_command_endpoint("ep_set_halt", *request_id, *ep_addr);
+            Some(("ep_set_halt", *request_id, Some(*ep_addr)))
+        }
+        EngineCmd::EpClearHalt {
+            request_id,
+            ep_addr,
+            ..
+        } => {
+            tap.emit_command_endpoint("ep_clear_halt", *request_id, *ep_addr);
+            Some(("ep_clear_halt", *request_id, Some(*ep_addr)))
+        }
+        EngineCmd::EpSetWedge {
+            request_id,
+            ep_addr,
+            ..
+        } => {
+            tap.emit_command_endpoint("ep_set_wedge", *request_id, *ep_addr);
+            Some(("ep_set_wedge", *request_id, Some(*ep_addr)))
+        }
+        EngineCmd::ListUdcs { .. }
+        | EngineCmd::GetStatus { .. }
+        | EngineCmd::EpInData { .. }
+        | EngineCmd::StartupAttach { .. } => None,
+    }
+}
+
+pub(crate) fn emit_cmd_busy_tap(tap: &TapHub, cmd: &EngineCmd) {
+    if !tap.has_subscribers() {
+        return;
+    }
+    if let Some((command, request_id, ep_addr)) = emit_cmd_tap(tap, cmd) {
+        tap.emit_command_result(CommandResultTap {
+            command,
+            request_id,
+            ep_addr,
+            ok: false,
+            error_code: Some(ErrorCode::Busy),
+            message: Some("daemon command queue full".to_owned()),
+            warnings: Vec::new(),
+        });
+    }
+}
+
+fn ep0_setup_action_for_ep0_action(action: &Ep0Action) -> Ep0SetupAction {
+    match action {
+        Ep0Action::WriteIn { .. } => Ep0SetupAction::WriteIn,
+        Ep0Action::ReadOut(_) => Ep0SetupAction::ReadOut,
+        Ep0Action::ReadOutAndStoreBuffer { .. } => Ep0SetupAction::ReadOutBuffer,
+        Ep0Action::ReadOutAndNotify { .. } => Ep0SetupAction::ReadOutNotify,
+        Ep0Action::Stall => Ep0SetupAction::Stall,
+        Ep0Action::Forward { .. } => Ep0SetupAction::Forward,
+    }
+}
+
+fn ep0_setup_action_for_decision(decision: &RouteDecision) -> Ep0SetupAction {
+    match decision {
+        RouteDecision::Ep0(action) => ep0_setup_action_for_ep0_action(action),
+        RouteDecision::SetConfiguration { .. } => Ep0SetupAction::SetConfiguration,
+        RouteDecision::SetInterface { .. } => Ep0SetupAction::SetInterface,
+        RouteDecision::SetEndpointHalt { .. } => Ep0SetupAction::SetEndpointHalt,
+        RouteDecision::ClearEndpointHalt { .. } => Ep0SetupAction::ClearEndpointHalt,
+    }
+}
+
 fn spawn_teardown(
     session: ActiveSession,
     out_registry: &OutRegistry,
+    tap: &TapHub,
 ) -> oneshot::Receiver<TeardownReport> {
     out_registry.clear();
     // Drop receivers before joining threads so blocking sends can never deadlock.
@@ -3165,22 +3877,44 @@ fn spawn_teardown(
         ep0_worker,
         ep0_done_rx,
         in_done_tx,
-        in_done_rx,
+        mut in_done_rx,
         workers,
         ..
     } = session;
     drop(event_rx);
     drop(ep0_done_rx);
+    // Close before draining so concurrent worker sends linearize into either this drain or
+    // workers' TrySendError::Closed tap fallback.
+    in_done_rx.close();
+    while let Ok(done) = in_done_rx.try_recv() {
+        tap.emit_ep_in_complete(
+            done.ep_addr,
+            done.request_id,
+            done.ok,
+            done.bytes_written,
+            done.error,
+        );
+    }
     drop(in_done_rx);
     drop(in_done_tx);
 
+    let tap = tap.clone();
     let (tx, rx) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
         let mut report = TeardownReport::default();
-        for (_, worker) in workers {
-            let (joined, _res, _drained) = worker.stop_and_disable(&*session);
+        for (ep_addr, worker) in workers {
+            let (joined, _res, drained) = worker.stop_and_disable(&*session);
             if !joined {
                 report.any_worker_leak = true;
+            }
+            for job in drained {
+                tap.emit_ep_in_complete(
+                    ep_addr,
+                    job.request_id,
+                    false,
+                    0,
+                    Some("cancelled by detach".to_owned()),
+                );
             }
         }
         if !event_reader.stop_and_join(&*session) {
@@ -3198,23 +3932,28 @@ fn spawn_teardown(
     rx
 }
 
+struct EndpointSpawnCtx<'a> {
+    session: &'a Arc<dyn GadgetSession>,
+    eps_info: &'a [EpInfo],
+    in_done_tx: &'a mpsc::Sender<InDone>,
+    out_registry: &'a OutRegistry,
+    tap: &'a TapHub,
+    controller_detached: bool,
+}
+
 type EnableSetSuccess = (BTreeMap<u8, EpWorker>, Vec<(u8, u8, u8, u8, String)>);
 type EnableSetFailure = (BTreeMap<u8, EpWorker>, String, bool);
 
 fn enable_endpoint_set(
-    session: &Arc<dyn GadgetSession>,
-    eps_info: &[EpInfo],
+    ctx: &EndpointSpawnCtx<'_>,
     eps: &[ResolvedEndpointPlan],
-    in_done_tx: &mpsc::Sender<InDone>,
-    out_registry: &OutRegistry,
-    controller_detached: bool,
 ) -> Result<EnableSetSuccess, EnableSetFailure> {
     let sorted = allocator::sort_endpoints_for_enable(eps);
     let mut workers = BTreeMap::new();
     let mut hw_names = Vec::with_capacity(sorted.len());
 
     for ep in sorted {
-        let handle = match session.ep_enable(&ep.desc_9b) {
+        let handle = match ctx.session.ep_enable(&ep.desc_9b) {
             Ok(h) => h,
             Err(err) => {
                 return Err((
@@ -3224,7 +3963,8 @@ fn enable_endpoint_set(
                 ));
             }
         };
-        let hw_name = eps_info
+        let hw_name = ctx
+            .eps_info
             .iter()
             .find(|info| info.kernel_index == handle.0)
             .map_or_else(|| ep.hw_name.clone(), |info| info.name.clone());
@@ -3237,25 +3977,32 @@ fn enable_endpoint_set(
         ));
 
         let worker = if (ep.ep_addr & 0x80) != 0 {
-            EpWorker::spawn_in(Arc::clone(session), handle, ep.ep_addr, in_done_tx.clone())
+            EpWorker::spawn_in(
+                Arc::clone(ctx.session),
+                handle,
+                ep.ep_addr,
+                ctx.in_done_tx.clone(),
+                ctx.tap.clone(),
+            )
         } else {
             match EpWorker::spawn_out(
-                Arc::clone(session),
+                Arc::clone(ctx.session),
                 handle,
                 ep.ep_addr,
                 ep.transfer,
                 ep.max_packet_size,
-                controller_detached,
-                out_registry.notifier(),
+                ctx.controller_detached,
+                ctx.out_registry.notifier(),
+                ctx.tap.clone(),
             ) {
                 Ok(w) => {
                     if let Some(q) = w.out_queue() {
-                        out_registry.register(ep.ep_addr, q);
+                        ctx.out_registry.register(ep.ep_addr, q);
                     }
                     w
                 }
                 Err(err) => {
-                    let _ = session.ep_disable(handle);
+                    let _ = ctx.session.ep_disable(handle);
                     return Err((
                         workers,
                         format!("failed to spawn OUT worker for 0x{:02x}: {err}", ep.ep_addr),
@@ -3279,24 +4026,19 @@ type RestoreResult = (
     bool,
 );
 
-#[allow(clippy::too_many_arguments)]
 fn attempt_restore_config(
-    session: &Arc<dyn GadgetSession>,
-    eps_info: &[EpInfo],
+    ctx: &EndpointSpawnCtx<'_>,
     resolved: &allocator::ResolvedDescriptors,
     prev_config: u8,
     prev_alts: &BTreeMap<u8, u8>,
-    in_done_tx: &mpsc::Sender<InDone>,
-    out_registry: &OutRegistry,
-    controller_detached: bool,
     original_err: String,
 ) -> RestoreResult {
     if prev_config == 0 {
-        let _ = session.vbus_draw(0);
+        let _ = ctx.session.vbus_draw(0);
         return (BTreeMap::new(), Vec::new(), None, original_err, false);
     }
     let Some(prev_cfg) = resolved.config(prev_config) else {
-        let _ = session.vbus_draw(0);
+        let _ = ctx.session.vbus_draw(0);
         return (BTreeMap::new(), Vec::new(), None, original_err, false);
     };
     let restore_eps: Vec<ResolvedEndpointPlan> = prev_cfg
@@ -3305,27 +4047,20 @@ fn attempt_restore_config(
         .filter(|ep| prev_alts.get(&ep.interface).copied().unwrap_or(0) == ep.alt_setting)
         .cloned()
         .collect();
-    match enable_endpoint_set(
-        session,
-        eps_info,
-        &restore_eps,
-        in_done_tx,
-        out_registry,
-        controller_detached,
-    ) {
+    match enable_endpoint_set(ctx, &restore_eps) {
         Ok((workers, hw_names)) => {
             let units = (prev_cfg.max_power_ma / 2).min(255) as u8;
-            let _ = session.vbus_draw(units);
-            if let Err(err) = session.configure() {
-                out_registry.clear();
+            let _ = ctx.session.vbus_draw(units);
+            if let Err(err) = ctx.session.configure() {
+                ctx.out_registry.clear();
                 let mut leaked = false;
                 for (_, w) in workers {
-                    let (joined, _, _) = w.stop_and_disable(&**session);
+                    let (joined, _, _) = w.stop_and_disable(&**ctx.session);
                     if !joined {
                         leaked = true;
                     }
                 }
-                let _ = session.vbus_draw(0);
+                let _ = ctx.session.vbus_draw(0);
                 return (
                     BTreeMap::new(),
                     Vec::new(),
@@ -3343,14 +4078,14 @@ fn attempt_restore_config(
             )
         }
         Err((partial, restore_err, mut leaked)) => {
-            out_registry.clear();
+            ctx.out_registry.clear();
             for (_, w) in partial {
-                let (joined, _, _) = w.stop_and_disable(&**session);
+                let (joined, _, _) = w.stop_and_disable(&**ctx.session);
                 if !joined {
                     leaked = true;
                 }
             }
-            let _ = session.vbus_draw(0);
+            let _ = ctx.session.vbus_draw(0);
             (
                 BTreeMap::new(),
                 Vec::new(),

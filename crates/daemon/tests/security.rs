@@ -115,6 +115,7 @@ async fn origin_header_rejected_with_403_when_unauthenticated_but_allowed_with_t
             protocol_version: PROTOCOL_VERSION,
             token: Some("secret-token".to_owned()),
             read_only: true,
+            observe: None,
         },
     )
     .await;
@@ -141,6 +142,7 @@ async fn auth_checked_before_version_and_empty_token_ignored_when_disabled() {
             protocol_version: 99,
             token: None,
             read_only: true,
+            observe: None,
         },
     )
     .await;
@@ -160,6 +162,7 @@ async fn auth_checked_before_version_and_empty_token_ignored_when_disabled() {
             protocol_version: 99,
             token: Some("wrong-token".to_owned()),
             read_only: true,
+            observe: None,
         },
     )
     .await;
@@ -179,6 +182,7 @@ async fn auth_checked_before_version_and_empty_token_ignored_when_disabled() {
             protocol_version: 99,
             token: Some("good-token".to_owned()),
             read_only: true,
+            observe: None,
         },
     )
     .await;
@@ -200,6 +204,7 @@ async fn auth_checked_before_version_and_empty_token_ignored_when_disabled() {
             protocol_version: PROTOCOL_VERSION,
             token: Some(String::new()),
             read_only: false,
+            observe: None,
         },
     )
     .await;
@@ -218,6 +223,7 @@ async fn auth_checked_before_version_and_empty_token_ignored_when_disabled() {
             protocol_version: PROTOCOL_VERSION,
             token: None,
             read_only: false,
+            observe: None,
         },
     )
     .await;
@@ -309,6 +315,7 @@ async fn pre_auth_rejects_oversized_text_binary_and_flushes_pings() {
             protocol_version: PROTOCOL_VERSION,
             token: None,
             read_only: true,
+            observe: None,
         },
     )
     .await;
