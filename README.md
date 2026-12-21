@@ -20,7 +20,7 @@ Any Linux board with the following can run `fake-usbd`:
 - Linux Raw Gadget at `/dev/raw-gadget`: mainline `CONFIG_USB_RAW_GADGET` on Linux 5.7 or newer, or the matching `xairy/raw-gadget` out-of-tree module on older kernels. Pre-6.18 kernels cap single transfers at `PAGE_SIZE` (4096 bytes). See [docs/hardware-notes.md](docs/hardware-notes.md).
 - Rust 1.88 or newer to build from source. Non-Linux hosts compile with a stub backend and `MockBackend` for automated tests.
 
-The officially supported and hardware-verified board is the **Orange Pi One** (Allwinner H3, `musb_hdrc`, Armbian Trixie). Other Linux SBCs can run `fake-usbd` with adapted overlay and deployment files. Pass `--skip-overlay` to [`deploy/setup-board.sh`](deploy/setup-board.sh) to skip the Allwinner H3 overlay.
+Currently, the only officially supported and hardware-verified board is the **Orange Pi One** (Allwinner H3, `musb_hdrc`, Armbian Trixie). Other Linux SBCs can run `fake-usbd` with adapted overlay and deployment files. Pass `--skip-overlay` to [`deploy/setup-board.sh`](deploy/setup-board.sh) to skip the Allwinner H3 overlay.
 
 ## Repository Layout
 
