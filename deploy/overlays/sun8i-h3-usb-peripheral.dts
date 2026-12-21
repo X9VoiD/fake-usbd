@@ -1,0 +1,27 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "allwinner,sun8i-h3";
+
+    fragment@0 {
+        target-path = "/soc/usb@1c19000";
+        __overlay__ {
+            dr_mode = "peripheral";
+        };
+    };
+
+    fragment@1 {
+        target-path = "/soc/usb@1c1a000";
+        __overlay__ {
+            status = "disabled";
+        };
+    };
+
+    fragment@2 {
+        target-path = "/soc/usb@1c1a400";
+        __overlay__ {
+            status = "disabled";
+        };
+    };
+};

@@ -1,0 +1,5 @@
+/target/
+/out/
+*.dtbo
+.DS_Store
+Thumbs.db

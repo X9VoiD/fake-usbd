@@ -1,0 +1,165 @@
+{
+  "name": "hid-keyboard",
+  "speed": "high",
+  "disconnect_policy": "detach",
+  "allow_nonstandard": false,
+  "descriptors": {
+    "device": {
+      "mode": "structured",
+      "bcd_usb": 512,
+      "device_class": 0,
+      "device_subclass": 0,
+      "device_protocol": 0,
+      "max_packet_size0": 64,
+      "vendor_id": 4617,
+      "product_id": 1,
+      "bcd_device": 256,
+      "manufacturer_index": 1,
+      "product_index": 2,
+      "serial_index": 3,
+      "num_configurations": 1
+    },
+    "configs": [
+      {
+        "mode": "structured",
+        "config_value": 1,
+        "attributes": 128,
+        "max_power_ma": 100,
+        "config_string_index": 0,
+        "iads": [],
+        "interfaces": [
+          {
+            "interface_number": 0,
+            "alt_setting": 0,
+            "class": 3,
+            "subclass": 1,
+            "protocol": 1,
+            "string_index": 0,
+            "class_descriptors": [
+              {
+                "mode": "hid",
+                "bcd_hid": 273,
+                "country_code": 0,
+                "report_descriptors": [
+                  "05010906a101050719e029e71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100c0"
+                ],
+                "physical_descriptors": []
+              }
+            ],
+            "endpoints": [
+              {
+                "address": {
+                  "mode": "auto",
+                  "dir": "in"
+                },
+                "transfer": "interrupt",
+                "max_packet_size": 8,
+                "interval": 7
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "strings": {
+      "lang_id": 1033,
+      "entries": {
+        "1": "fake-usbd",
+        "2": "Virtual HID Keyboard",
+        "3": "0001"
+      }
+    },
+    "extra_descriptors": []
+  },
+  "control_rules": [
+    {
+      "name": "set_idle",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 10,
+        "w_index": 0
+      },
+      "action": {
+        "action": "ack"
+      }
+    },
+    {
+      "name": "get_idle",
+      "matcher": {
+        "bm_request_type": 161,
+        "b_request": 2,
+        "w_index": 0
+      },
+      "action": {
+        "action": "static_bytes",
+        "bytes": "00",
+        "truncate": true,
+        "auto_zlp": true
+      }
+    },
+    {
+      "name": "set_protocol",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 11,
+        "w_index": 0
+      },
+      "action": {
+        "action": "ack"
+      }
+    },
+    {
+      "name": "get_protocol",
+      "matcher": {
+        "bm_request_type": 161,
+        "b_request": 3,
+        "w_index": 0
+      },
+      "action": {
+        "action": "static_bytes",
+        "bytes": "01",
+        "truncate": true,
+        "auto_zlp": true
+      }
+    },
+    {
+      "name": "set_report_leds",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 9,
+        "w_value": 512,
+        "w_index": 0
+      },
+      "action": {
+        "action": "buffer",
+        "buffer_id": "leds",
+        "notify_on_write": true
+      }
+    },
+    {
+      "name": "get_report_input",
+      "matcher": {
+        "bm_request_type": 161,
+        "b_request": 1,
+        "w_value": 256,
+        "w_index": 0
+      },
+      "action": {
+        "action": "buffer",
+        "buffer_id": "last_key",
+        "notify_on_write": false
+      }
+    }
+  ],
+  "default_unmatched": {
+    "action": "forward",
+    "timeout_ms": 200,
+    "fallback": {
+      "action": "stall"
+    }
+  },
+  "initial_buffers": {
+    "last_key": "0000000000000000",
+    "leds": "00"
+  }
+}

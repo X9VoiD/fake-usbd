@@ -1,0 +1,37 @@
+[Unit]
+Description=fake-usbd USB Raw Gadget Daemon
+After=network-online.target systemd-udevd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fakeusbd
+Group=fakeusbd
+EnvironmentFile=/etc/fake-usbd/env
+ExecStart=/usr/local/bin/fake-usbd
+Restart=on-failure
+RestartSec=2
+
+# Device access: allow only /dev/raw-gadget.
+# Do NOT enable PrivateDevices=yes, which hides /dev/raw-gadget from the service.
+DevicePolicy=closed
+DeviceAllow=/dev/raw-gadget rw
+
+# Additional hardening (ProtectKernelTunables keeps /sys/class/udc readable).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/fake-usbd/profiles
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,53 @@
+{
+  "name": "raw-minimal",
+  "speed": "high",
+  "disconnect_policy": "detach",
+  "allow_nonstandard": true,
+  "descriptors": {
+    "device": {
+      "mode": "raw",
+      "bytes": "12010002ff00004009120300000101020001"
+    },
+    "configs": [
+      {
+        "mode": "raw",
+        "config_value": 1,
+        "max_power_ma": 100,
+        "bytes": "0902190001010080320904000001ff00000007058103080007",
+        "interfaces": [
+          {
+            "interface_number": 0,
+            "alt_setting": 0
+          }
+        ],
+        "endpoints": [
+          {
+            "ep_addr": 129,
+            "transfer": "interrupt",
+            "max_packet_size": 8,
+            "interval": 7,
+            "interface": 0,
+            "alt_setting": 0
+          }
+        ]
+      }
+    ],
+    "strings": {
+      "lang_id": 1033,
+      "entries": {
+        "1": "fake-usbd",
+        "2": "Raw Minimal Device"
+      }
+    },
+    "extra_descriptors": []
+  },
+  "control_rules": [],
+  "default_unmatched": {
+    "action": "forward",
+    "timeout_ms": 200,
+    "fallback": {
+      "action": "stall"
+    }
+  },
+  "initial_buffers": {}
+}

@@ -1,0 +1,166 @@
+{
+  "name": "hid-feature-custom",
+  "speed": "high",
+  "disconnect_policy": "detach",
+  "allow_nonstandard": false,
+  "descriptors": {
+    "device": {
+      "mode": "structured",
+      "bcd_usb": 512,
+      "device_class": 0,
+      "device_subclass": 0,
+      "device_protocol": 0,
+      "max_packet_size0": 64,
+      "vendor_id": 4617,
+      "product_id": 2,
+      "bcd_device": 256,
+      "manufacturer_index": 1,
+      "product_index": 2,
+      "serial_index": 3,
+      "num_configurations": 1
+    },
+    "configs": [
+      {
+        "mode": "structured",
+        "config_value": 1,
+        "attributes": 128,
+        "max_power_ma": 100,
+        "config_string_index": 0,
+        "iads": [],
+        "interfaces": [
+          {
+            "interface_number": 0,
+            "alt_setting": 0,
+            "class": 3,
+            "subclass": 0,
+            "protocol": 0,
+            "string_index": 0,
+            "class_descriptors": [
+              {
+                "mode": "hid",
+                "bcd_hid": 273,
+                "country_code": 0,
+                "report_descriptors": [
+                  "0600ff0901a101150026ff0075089507850109028102090391020904b10285020905b102c0"
+                ],
+                "physical_descriptors": []
+              }
+            ],
+            "endpoints": [
+              {
+                "address": {
+                  "mode": "auto",
+                  "dir": "in"
+                },
+                "transfer": "interrupt",
+                "max_packet_size": 8,
+                "interval": 7
+              },
+              {
+                "address": {
+                  "mode": "auto",
+                  "dir": "out"
+                },
+                "transfer": "interrupt",
+                "max_packet_size": 8,
+                "interval": 7
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "strings": {
+      "lang_id": 1033,
+      "entries": {
+        "1": "fake-usbd",
+        "2": "Virtual HID Feature Device",
+        "3": "0002"
+      }
+    },
+    "extra_descriptors": []
+  },
+  "control_rules": [
+    {
+      "name": "set_idle",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 10,
+        "w_index": 0
+      },
+      "action": {
+        "action": "ack"
+      }
+    },
+    {
+      "name": "get_feature_1",
+      "matcher": {
+        "bm_request_type": 161,
+        "b_request": 1,
+        "w_value": 769,
+        "w_index": 0
+      },
+      "action": {
+        "action": "buffer",
+        "buffer_id": "feature_1",
+        "notify_on_write": false
+      }
+    },
+    {
+      "name": "set_feature_1",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 9,
+        "w_value": 769,
+        "w_index": 0
+      },
+      "action": {
+        "action": "buffer",
+        "buffer_id": "feature_1",
+        "notify_on_write": true
+      }
+    },
+    {
+      "name": "get_feature_2",
+      "matcher": {
+        "bm_request_type": 161,
+        "b_request": 1,
+        "w_value": 770,
+        "w_index": 0
+      },
+      "action": {
+        "action": "forward",
+        "timeout_ms": 200,
+        "fallback": {
+          "action": "stall"
+        }
+      }
+    },
+    {
+      "name": "set_feature_2_notify_only",
+      "matcher": {
+        "bm_request_type": 33,
+        "b_request": 9,
+        "w_value": 770,
+        "w_index": 0
+      },
+      "action": {
+        "action": "forward",
+        "timeout_ms": 200,
+        "fallback": {
+          "action": "stall"
+        }
+      }
+    }
+  ],
+  "default_unmatched": {
+    "action": "forward",
+    "timeout_ms": 200,
+    "fallback": {
+      "action": "stall"
+    }
+  },
+  "initial_buffers": {
+    "feature_1": "0100000000000000"
+  }
+}
