@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use fake_usbd_protocol::{SetupPacket, UdcEntry, UsbSpeed};
 
@@ -92,6 +93,8 @@ struct MockSessionState {
     pending_vbus_errors: VecDeque<BackendError>,
     ep0_in_pending: bool,
     ep0_out_pending: bool,
+    ep0_in_seq: u64,
+    ep0_out_seq: u64,
     ep0_in_flight: bool,
     ep0_held: bool,
     ep0_release_requested: bool,
@@ -116,6 +119,8 @@ impl MockSessionState {
             pending_vbus_errors: VecDeque::new(),
             ep0_in_pending: false,
             ep0_out_pending: false,
+            ep0_in_seq: 0,
+            ep0_out_seq: 0,
             ep0_in_flight: false,
             ep0_held: false,
             ep0_release_requested: false,
@@ -127,6 +132,10 @@ impl MockSessionState {
             pending_out_by_addr: BTreeMap::new(),
             closed: false,
         }
+    }
+
+    fn slot_ref(&self, handle: EpHandle) -> Option<&MockEpSlot> {
+        self.eps.iter().find(|slot| slot.info.kernel_index == handle.0)
     }
 
     fn slot_mut(&mut self, handle: EpHandle) -> Result<&mut MockEpSlot, BackendError> {
@@ -158,8 +167,10 @@ impl MockSessionState {
             if setup.w_length == 0 || !setup.is_in() {
                 self.ep0_in_pending = false;
                 self.ep0_out_pending = true;
+                self.ep0_out_seq = self.ep0_out_seq.wrapping_add(1);
             } else {
                 self.ep0_in_pending = true;
+                self.ep0_in_seq = self.ep0_in_seq.wrapping_add(1);
                 self.ep0_out_pending = false;
             }
         }
@@ -204,6 +215,21 @@ impl MockSession {
             return false;
         }
         info.limits.maxpacket_limit >= base
+    }
+}
+
+struct Ep0FlightReset<'a> {
+    state: &'a Mutex<MockSessionState>,
+    cond: &'a Condvar,
+}
+
+impl Drop for Ep0FlightReset<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(self.state);
+        state.ep0_in_flight = false;
+        state.ep0_held = false;
+        state.ep0_release_requested = false;
+        self.cond.notify_all();
     }
 }
 
@@ -263,104 +289,123 @@ impl GadgetSession for MockSession {
             data: data.to_vec(),
             zero,
         });
-        let mut state = lock_unpoisoned(&self.state);
-        if state.ep0_in_flight {
-            return Err(BackendError::Failed);
-        }
-        if !state.ep0_in_pending {
-            return Err(BackendError::Failed);
-        }
-        state.ep0_in_flight = true;
+        let entry_seq = {
+            let mut state = lock_unpoisoned(&self.state);
+            if state.ep0_in_flight || !state.ep0_in_pending {
+                return Err(BackendError::Failed);
+            }
+            state.ep0_in_flight = true;
+            state.ep0_in_seq
+        };
+        let _flight = Ep0FlightReset {
+            state: &self.state,
+            cond: &self.cond,
+        };
 
+        let mut state = lock_unpoisoned(&self.state);
         if state.hold_next_ep0 {
             state.hold_next_ep0 = false;
+            if let Some(err) = state.pending_ep0_errors.pop_front() {
+                return Err(err);
+            }
+            if state.ep0_interrupt_pending {
+                state.ep0_interrupt_pending = false;
+                return Err(BackendError::Interrupted);
+            }
+            if state.closed {
+                return Err(BackendError::Disconnected);
+            }
             state.ep0_held = true;
             state.ep0_release_requested = false;
+            self.cond.notify_all();
             while state.ep0_in_flight
                 && !state.ep0_release_requested
                 && !state.ep0_interrupt_pending
                 && !state.closed
             {
                 if let Some(err) = state.pending_ep0_errors.pop_front() {
-                    state.ep0_held = false;
-                    state.ep0_release_requested = false;
-                    state.ep0_in_flight = false;
                     return Err(err);
                 }
                 state = wait_unpoisoned(&self.cond, state);
             }
-            state.ep0_held = false;
-            state.ep0_release_requested = false;
             if state.ep0_interrupt_pending {
                 state.ep0_interrupt_pending = false;
-                state.ep0_in_flight = false;
                 return Err(BackendError::Interrupted);
             }
         }
 
         if let Some(err) = state.pending_ep0_errors.pop_front() {
-            state.ep0_in_flight = false;
             return Err(err);
         }
         if state.closed {
-            state.ep0_in_flight = false;
             return Err(BackendError::Disconnected);
         }
 
-        state.ep0_in_flight = false;
-        state.ep0_in_pending = false;
+        if state.ep0_in_seq == entry_seq {
+            state.ep0_in_pending = false;
+        }
+        drop(state);
         self.shared.record_ep0_write(data.to_vec(), zero);
         Ok(data.len())
     }
 
     fn ep0_read(&self, max_len: usize) -> Result<Vec<u8>, BackendError> {
         self.shared.record_call(MockCall::Ep0Read { max_len });
-        let mut state = lock_unpoisoned(&self.state);
-        if state.ep0_in_flight {
-            return Err(BackendError::Failed);
-        }
-        if !state.ep0_out_pending {
-            return Err(BackendError::Failed);
-        }
-        state.ep0_in_flight = true;
+        let entry_seq = {
+            let mut state = lock_unpoisoned(&self.state);
+            if state.ep0_in_flight || !state.ep0_out_pending {
+                return Err(BackendError::Failed);
+            }
+            state.ep0_in_flight = true;
+            state.ep0_out_seq
+        };
+        let _flight = Ep0FlightReset {
+            state: &self.state,
+            cond: &self.cond,
+        };
 
+        let mut state = lock_unpoisoned(&self.state);
         if state.hold_next_ep0 {
             state.hold_next_ep0 = false;
+            if let Some(err) = state.pending_ep0_errors.pop_front() {
+                return Err(err);
+            }
+            if state.ep0_interrupt_pending {
+                state.ep0_interrupt_pending = false;
+                return Err(BackendError::Interrupted);
+            }
+            if state.closed {
+                return Err(BackendError::Disconnected);
+            }
             state.ep0_held = true;
             state.ep0_release_requested = false;
+            self.cond.notify_all();
             while state.ep0_in_flight
                 && !state.ep0_release_requested
                 && !state.ep0_interrupt_pending
                 && !state.closed
             {
                 if let Some(err) = state.pending_ep0_errors.pop_front() {
-                    state.ep0_held = false;
-                    state.ep0_release_requested = false;
-                    state.ep0_in_flight = false;
                     return Err(err);
                 }
                 state = wait_unpoisoned(&self.cond, state);
             }
-            state.ep0_held = false;
-            state.ep0_release_requested = false;
             if state.ep0_interrupt_pending {
                 state.ep0_interrupt_pending = false;
-                state.ep0_in_flight = false;
                 return Err(BackendError::Interrupted);
             }
         }
 
         if let Some(err) = state.pending_ep0_errors.pop_front() {
-            state.ep0_in_flight = false;
             return Err(err);
         }
         if state.closed {
-            state.ep0_in_flight = false;
             return Err(BackendError::Disconnected);
         }
 
-        state.ep0_in_flight = false;
-        state.ep0_out_pending = false;
+        if state.ep0_out_seq == entry_seq {
+            state.ep0_out_pending = false;
+        }
         let mut data = state.pending_ep0_out.pop_front().unwrap_or_default();
         if data.len() > max_len {
             data.truncate(max_len);
@@ -461,6 +506,7 @@ impl GadgetSession for MockSession {
             slot.in_io = true;
         }
 
+        let mut notified_queued = false;
         loop {
             let outcome = {
                 let state_ref = &mut *state;
@@ -499,6 +545,10 @@ impl GadgetSession for MockSession {
             if let Some(res) = outcome {
                 return res;
             }
+            if !notified_queued {
+                notified_queued = true;
+                self.cond.notify_all();
+            }
             state = wait_unpoisoned(&self.cond, state);
         }
     }
@@ -527,6 +577,9 @@ impl GadgetSession for MockSession {
             slot.in_io = true;
             let held = slot.hold_next_write;
             slot.hold_next_write = false;
+            if held {
+                self.cond.notify_all();
+            }
             held
         };
 
@@ -1034,13 +1087,16 @@ impl MockController {
         state.hold_next_ep0 = true;
     }
 
-    pub fn release_ep0(&self) {
+    #[must_use]
+    pub fn release_ep0(&self) -> bool {
         let session = self.require_session();
         let mut state = lock_unpoisoned(&session.state);
         if state.ep0_held {
             state.ep0_release_requested = true;
+            session.cond.notify_all();
+            return true;
         }
-        session.cond.notify_all();
+        false
     }
 
     pub fn ep0_is_held(&self) -> bool {
@@ -1051,6 +1107,41 @@ impl MockController {
     pub fn ep0_in_flight(&self) -> bool {
         let session = self.require_session();
         lock_unpoisoned(&session.state).ep0_in_flight
+    }
+
+    fn wait_state(&self, timeout: Duration, pred: impl Fn(&MockSessionState) -> bool) -> bool {
+        let session = self.require_session();
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .expect("wait_state timeout overflow");
+        let mut state = lock_unpoisoned(&session.state);
+        loop {
+            if pred(&state) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = session
+                .cond
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
+
+    pub fn wait_for_ep0_held(&self, timeout: Duration) -> bool {
+        self.wait_state(timeout, |state| state.ep0_held)
+    }
+
+    pub fn wait_for_ep_urb_queued(&self, handle: EpHandle, timeout: Duration) -> bool {
+        self.wait_state(timeout, |state| {
+            state
+                .slot_ref(handle)
+                .expect("valid endpoint handle for wait_for_ep_urb_queued")
+                .urb_queued
+        })
     }
 
     pub fn hold_next_ep_write(&self, handle: EpHandle) {
@@ -1249,7 +1340,7 @@ mod tests {
         let session = backend.open_session(&udc, UsbSpeed::High).unwrap();
 
         controller.hold_next_ep0();
-        controller.release_ep0();
+        assert!(!controller.release_ep0());
         assert!(!controller.ep0_is_held());
         assert!(!controller.ep0_in_flight());
 
@@ -1267,15 +1358,57 @@ mod tests {
 
         let session_bg = Arc::clone(&session);
         let reader = thread::spawn(move || session_bg.ep0_read(2));
-        while !controller.ep0_is_held() {
-            thread::yield_now();
-        }
+        assert!(controller.wait_for_ep0_held(Duration::from_secs(3)));
         assert!(controller.ep0_in_flight());
 
-        controller.release_ep0();
+        assert!(controller.release_ep0());
         assert_eq!(reader.join().unwrap().unwrap(), vec![0xAB, 0xCD]);
         assert!(!controller.ep0_is_held());
         assert!(!controller.ep0_in_flight());
+
+        // Injected error during hold aborts the call and clears hold/in-flight flags.
+        controller.hold_next_ep0();
+        controller
+            .inject_event(RawUsbEvent::Control(MockController::control_setup(
+                USB_DIR_OUT,
+                0x09,
+                0x0200,
+                0,
+                2,
+            )))
+            .unwrap();
+        let _ = session.fetch_event().unwrap();
+        let session_bg2 = Arc::clone(&session);
+        let reader2 = thread::spawn(move || session_bg2.ep0_read(2));
+        assert!(controller.wait_for_ep0_held(Duration::from_secs(3)));
+        controller.inject_ep0_error(BackendError::Disconnected);
+        assert_eq!(reader2.join().unwrap(), Err(BackendError::Disconnected));
+        assert!(!controller.ep0_is_held());
+        assert!(!controller.ep0_in_flight());
+    }
+
+    #[test]
+    fn ep0_overlapping_same_direction_setup_preserves_new_pending_flag() {
+        let (backend, controller) = MockBackend::with_musb_hdrc();
+        let udc = backend.list_udcs().unwrap().remove(0);
+        let session = backend.open_session(&udc, UsbSpeed::High).unwrap();
+
+        let out_setup = MockController::control_setup(USB_DIR_OUT, 0x09, 0x0200, 0, 2);
+        controller.hold_next_ep0();
+        controller.inject_ep0_out_data(vec![0x11, 0x22]);
+        controller.inject_event(RawUsbEvent::Control(out_setup)).unwrap();
+        let _ = session.fetch_event().unwrap();
+
+        let session_bg = Arc::clone(&session);
+        let reader = thread::spawn(move || session_bg.ep0_read(2));
+        assert!(controller.wait_for_ep0_held(Duration::from_secs(3)));
+
+        // Fetching a second OUT SETUP while the first ep0_read is held must survive exit.
+        controller.inject_event(RawUsbEvent::Control(out_setup)).unwrap();
+        let _ = session.fetch_event().unwrap();
+        assert!(controller.release_ep0());
+        assert_eq!(reader.join().unwrap().unwrap(), vec![0x11, 0x22]);
+        assert_eq!(controller.ep0_pending(), (false, true));
     }
 
     #[test]
@@ -1313,12 +1446,7 @@ mod tests {
         let reader = thread::spawn(move || session_bg.ep_read(h_out, 512));
 
         // Wait until ep_read marks urb_queued = true.
-        loop {
-            if let Some((_, true, _, _)) = controller.ep_flags(h_out) {
-                break;
-            }
-            thread::yield_now();
-        }
+        assert!(controller.wait_for_ep_urb_queued(h_out, Duration::from_secs(3)));
 
         assert_eq!(session.ep_disable(h_out), Err(BackendError::Busy));
         assert_eq!(session.ep_set_halt(h_out), Err(BackendError::Busy));
