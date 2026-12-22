@@ -436,6 +436,10 @@ impl Ep0Worker {
         )
     }
 
+    pub fn is_slot_occupied(&self) -> bool {
+        lock_unpoisoned(&self.slot.0).0.is_some()
+    }
+
     pub fn submit(&self, cmd: Ep0Cmd) -> Result<(), Ep0Cmd> {
         let mut guard = lock_unpoisoned(&self.slot.0);
         if guard.1 || guard.0.is_some() {

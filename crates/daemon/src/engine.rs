@@ -2171,6 +2171,15 @@ impl Engine {
         let Some(next_setup) = self.deferred_control.take() else {
             return;
         };
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.ep0_worker.is_slot_occupied())
+        {
+            // Keep the queued second SETUP and its state intact behind a stuck first call.
+            self.emit_deferred_dropped(next_setup);
+            return;
+        }
         // Mark the timed-out in-flight op superseded; late completion is discarded by gen check.
         self.pending_ep0_commit = None;
         self.close_active_ep0_trace(
@@ -4544,6 +4553,137 @@ mod tests {
             .count();
         assert_eq!(stall_count, 1, "failed CleanupStall must never chain/loop");
 
+        let ActiveSession {
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            ..
+        } = engine.active_session.take().unwrap();
+        drop(event_rx);
+        drop(ep0_done_rx);
+        assert!(event_reader.stop_and_join(&*noop_event_session));
+        assert!(ep0_worker.stop_and_join(&*session));
+    }
+
+    #[tokio::test]
+    async fn deferred_control_double_timeout_drops_third_without_clobbering_second() {
+        let (mock_backend, mock) = MockBackend::with_musb_hdrc();
+        let udc = mock_backend.list_udcs().unwrap().remove(0);
+        let session = mock_backend.open_session(&udc, UsbSpeed::High).unwrap();
+        let eps_info = session.eps_info().unwrap();
+
+        let profile = buffer_round_trip_profile();
+        let compiled = profile.validate_and_compile().unwrap().descriptors;
+        let router = RouterState::new(&profile);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+        let (_urgent_tx, urgent_rx) = mpsc::channel(URGENT_CHANNEL_CAP);
+        let (status_tx, _status_rx) = watch::channel(fake_usbd_protocol::DaemonStatus::default());
+        let noop_event_session = Arc::new(NoopEventSession::default());
+        let (event_reader, event_rx) =
+            EventReader::spawn(Arc::clone(&noop_event_session) as Arc<dyn GadgetSession>);
+        let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session), Clock::real());
+        let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
+        let tap = TapHub::new();
+        let mut tap_sub = tap
+            .try_subscribe(fake_usbd_protocol::ObserveFilter::default())
+            .unwrap();
+
+        let mut engine = Engine::new(EngineInit {
+            backend: Arc::new(mock_backend),
+            clock: Clock::real(),
+            default_udc_driver: None,
+            default_udc_device: None,
+            cmd_rx,
+            urgent_rx,
+            status_tx,
+            out_registry: OutRegistry::new(),
+            tap,
+            state: EngineState {
+                device_state: DeviceState::Attached,
+                loaded_profile: Some(LoadedProfile { profile, compiled }),
+                router,
+                status_error: None,
+            },
+            controller_connected: Arc::new(AtomicBool::new(false)),
+        });
+        engine.active_session = Some(ActiveSession {
+            session: Arc::clone(&session),
+            eps_info,
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            in_done_tx,
+            in_done_rx,
+            workers: BTreeMap::new(),
+        });
+
+        let set_buf = SetupPacket {
+            bm_request_type: 0x21,
+            b_request: 0x09,
+            w_value: 0x0200,
+            w_index: 0,
+            w_length: 2,
+        };
+        let get_buf = SetupPacket {
+            bm_request_type: 0xA1,
+            b_request: 0x01,
+            w_value: 0x0100,
+            w_index: 0,
+            w_length: 2,
+        };
+
+        // Hold SETUP #1 in flight inside ep0_read.
+        mock.hold_next_ep0();
+        mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
+        let _ = session.fetch_event().unwrap();
+        engine.handle_control_event(set_buf);
+        assert!(mock.wait_for_ep0_held(Duration::from_secs(3)));
+
+        // Defer SETUP #2, then time out #1 so #2 occupies ep0_worker's 1-deep slot.
+        engine.handle_control_event(set_buf);
+        engine.handle_deferred_control_timeout();
+        let second_state = engine.ep0_state;
+        assert!(matches!(second_state, Ep0State::InFlight { .. }));
+        assert!(engine.pending_ep0_commit.is_some());
+        assert!(
+            engine
+                .active_session
+                .as_ref()
+                .unwrap()
+                .ep0_worker
+                .is_slot_occupied()
+        );
+
+        // Defer SETUP #3, then trigger a second timeout while #1 is still held.
+        // #3 must be dropped without clobbering #2's state or pending buffer commit.
+        engine.handle_control_event(get_buf);
+        engine.handle_deferred_control_timeout();
+        assert_eq!(engine.ep0_state, second_state);
+        assert!(engine.pending_ep0_commit.is_some());
+        assert!(engine.deferred_control.is_none());
+        let saw_dropped = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(rec) = tap_sub.recv().await {
+                if matches!(
+                    rec.payload,
+                    fake_usbd_protocol::TapPayload::Ep0Setup {
+                        setup,
+                        action: Ep0SetupAction::DeferredDropped,
+                        ..
+                    } if setup == get_buf
+                ) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("timed out waiting for DeferredDropped tap record");
+        assert!(saw_dropped, "expected DeferredDropped for third SETUP");
+
+        // Release #1 and #2 cleanly so worker teardown joins without waiting.
+        assert!(mock.release_ep0());
         let ActiveSession {
             event_reader,
             event_rx,
