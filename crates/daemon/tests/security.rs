@@ -1,8 +1,12 @@
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use fake_usbd::backend::mock::MockBackend;
+use fake_usbd::clock::Clock;
 use fake_usbd::engine::{self, EngineConfig};
 use fake_usbd::server::{self, ServerConfig};
 use fake_usbd_protocol::{
@@ -26,12 +30,21 @@ struct TestServer {
 
 impl TestServer {
     async fn start(auth_token: Option<&str>) -> Self {
+        Self::start_with_options(auth_token, Clock::real(), None).await
+    }
+
+    async fn start_with_options(
+        auth_token: Option<&str>,
+        clock: Clock,
+        pre_auth_active: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         let (backend, _mock) = MockBackend::with_musb_hdrc();
         let (handles, engine_task) = engine::spawn(EngineConfig {
             backend: Arc::new(backend),
             default_udc_driver: None,
             default_udc_device: None,
             startup_profile: None,
+            clock: clock.clone(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
         let addr = listener.local_addr().expect("local addr");
@@ -39,6 +52,8 @@ impl TestServer {
         let config = ServerConfig {
             auth_token: auth_token.map(str::to_owned),
             engine: handles,
+            clock,
+            pre_auth_active,
         };
         let server_task = tokio::spawn(async move {
             let _ = server::serve(listener, config, async {
@@ -329,27 +344,54 @@ async fn pre_auth_rejects_oversized_text_binary_and_flushes_pings() {
 
 #[tokio::test]
 async fn pre_auth_per_ip_cap_drops_third_concurrent_connection() {
-    let srv = TestServer::start(None).await;
+    let active = Arc::new(AtomicUsize::new(0));
+    let srv = TestServer::start_with_options(None, Clock::real(), Some(Arc::clone(&active))).await;
 
     // Two raw TCP connections held before upgrading occupy both IP permits for 127.0.0.1.
     let _c1 = TcpStream::connect(srv.addr).await.unwrap();
     let _c2 = TcpStream::connect(srv.addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    common::wait_until("two pre-auth connections active", || {
+        active.load(Ordering::Acquire) == 2
+    })
+    .await;
 
     // Third connection should be dropped immediately without an HTTP 101/503 reply.
     let res = tokio::time::timeout(Duration::from_secs(2), connect_async(srv.url())).await;
     assert!(res.expect("should fail fast").is_err());
 
+    drop(_c1);
+    drop(_c2);
+    common::wait_until("pre-auth active count returned to 0", || {
+        active.load(Ordering::Acquire) == 0
+    })
+    .await;
+
     srv.shutdown().await;
 }
 
-#[tokio::test]
+// multi_thread is required because wait_for_async_waiters blocks on a condvar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_auth_deadline_closes_stalled_handshake_within_five_seconds() {
-    let srv = TestServer::start(None).await;
-    let start = Instant::now();
+    let (clock, manual) = Clock::manual();
+    let srv = TestServer::start_with_options(None, clock, None).await;
     let mut ws = connect_ws(srv.addr).await;
 
-    let closed = tokio::time::timeout(Duration::from_secs(7), async {
+    manual.wait_for_async_waiters(1, Duration::from_secs(3));
+    manual.advance(Duration::from_millis(4_999));
+
+    // Confirm connection remains open before deadline and that handle_connection entered read_hello.
+    ws.send(Message::Ping(b"still-open".to_vec().into()))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("timed out waiting for Pong before pre-auth deadline")
+        .expect("stream ended before pre-auth deadline")
+        .expect("ws error");
+    assert_eq!(pong, Message::Pong(b"still-open".to_vec().into()));
+
+    manual.advance(Duration::from_millis(1));
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(msg) = ws.next().await {
             if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
                 return true;
@@ -360,8 +402,6 @@ async fn pre_auth_deadline_closes_stalled_handshake_within_five_seconds() {
     .await
     .expect("server must close idle pre-auth client");
     assert!(closed);
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_secs(4) && elapsed <= Duration::from_secs(7));
 
     srv.shutdown().await;
 }

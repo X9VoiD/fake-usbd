@@ -3,17 +3,18 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    TestHarness, WireItem, bulk_and_int_profile, recv_binary, recv_item, recv_json, send_binary,
-    send_json, wait_until,
+    TestHarness, WireItem, bulk_and_int_profile, recv_binary, recv_json, recv_tap_until,
+    send_binary, send_json, wait_until,
 };
 use fake_usbd::backend::mock::MockCall;
 use fake_usbd::backend::{BackendError, EpHandle, RawUsbEvent};
+use fake_usbd::clock::Clock;
 use fake_usbd::workers::OutRegistry;
 use fake_usbd_protocol::{
-    BinaryFrame, BusEvent, ClientMessage, DeviceState, DisconnectPolicy, Ep0ReplyAction, ErrorCode,
-    MAX_EP_OUT_QUEUE_ITEMS, MAX_TOTAL_IN_QUEUE_ITEMS, ServerMessage, SetupPacket,
-    USB_FEATURE_ENDPOINT_HALT, USB_REQ_CLEAR_FEATURE, USB_REQ_SET_CONFIGURATION,
-    USB_REQ_SET_INTERFACE,
+    BinaryFrame, BusEvent, ClientMessage, DeviceState, DisconnectPolicy, Ep0Outcome,
+    Ep0ReplyAction, ErrorCode, MAX_EP_OUT_QUEUE_ITEMS, MAX_TOTAL_IN_QUEUE_ITEMS, ObserveFilter,
+    ServerMessage, SetupPacket, TapPayload, USB_FEATURE_ENDPOINT_HALT, USB_REQ_CLEAR_FEATURE,
+    USB_REQ_SET_CONFIGURATION, USB_REQ_SET_INTERFACE,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
@@ -240,11 +241,13 @@ async fn ep0_back_to_back_deferred_control_and_stale_reset_discard() {
     })
     .await;
     h.mock.inject_event(RawUsbEvent::Control(get_buf)).unwrap();
+    // Wait for event_reader to fetch GET_REPORT (strict deferral-before-completion ordering
+    // is covered deterministically by engine::tests::deferred_control_queues_while_in_flight_and_dispatches_after_commit).
     wait_until("GET_REPORT fetched by event_reader", || {
         h.mock.ep0_pending() == (true, false)
     })
     .await;
-    h.mock.release_ep0();
+    assert!(h.mock.release_ep0());
 
     // BufferWritten emitted for SET_REPORT, then GET_REPORT sees updated [0x77, 0x88].
     assert!(matches!(
@@ -276,19 +279,49 @@ async fn ep0_back_to_back_deferred_control_and_stale_reset_discard() {
             event: BusEvent::Reset
         }
     ));
+    let (mut obs, _) = h
+        .connect_observer_with_filter(ObserveFilter::default())
+        .await;
     // Releasing stale ep0_read simulates musb_read_setup() status=0 giveback.
-    h.mock.release_ep0();
-    wait_until("stale ep0_read completed", || !h.mock.ep0_in_flight()).await;
+    assert!(h.mock.release_ep0());
+    let _ = recv_tap_until(&mut obs, |r| {
+        matches!(
+            &r.payload,
+            TapPayload::Ep0Complete {
+                setup,
+                outcome: Ep0Outcome::Stale,
+                ..
+            } if *setup == set_buf
+        )
+    })
+    .await;
 
-    // Ensure no BufferWritten followed Reset.
-    let next = tokio::time::timeout(Duration::from_millis(80), ws.next()).await;
-    assert!(next.is_err(), "stale EP0 read must not emit BufferWritten");
+    // GetStatus acts as a FIFO barrier after handle_ep0_done has completed.
+    send_json(
+        &mut ws,
+        &ClientMessage::GetStatus {
+            request_id: Some(77),
+        },
+    )
+    .await;
+    loop {
+        match recv_json(&mut ws).await {
+            ServerMessage::Status {
+                request_id: Some(77),
+                ..
+            } => break,
+            ServerMessage::UsbEvent {
+                event: BusEvent::BufferWritten { .. },
+            } => panic!("stale EP0 read must not emit BufferWritten"),
+            _ => {}
+        }
+    }
 
     h.shutdown().await;
 }
 
 #[tokio::test]
-async fn ep0_pre_queue_einval_stalls_and_cleanup_stall_does_not_loop() {
+async fn ep0_pre_queue_einval_and_stale_disconnected_trigger_ep0_stall() {
     let h = TestHarness::start_musb().await;
     let mut ws = setup_configured_device(&h, DisconnectPolicy::Detach).await;
 
@@ -311,7 +344,8 @@ async fn ep0_pre_queue_einval_stalls_and_cleanup_stall_does_not_loop() {
     })
     .await;
 
-    // Stale InFlight Disconnected triggers exactly one CleanupStall; if it fails, it does NOT loop.
+    // Stale InFlight Disconnected triggers CleanupStall; non-chaining on failed CleanupStall
+    // is verified synchronously by engine::tests::failed_cleanup_stall_after_stale_disconnected_does_not_loop.
     h.mock.take_calls();
     h.mock.hold_next_ep0();
     h.mock.inject_ep0_stall_error(BackendError::Failed);
@@ -331,24 +365,16 @@ async fn ep0_pre_queue_einval_stalls_and_cleanup_stall_does_not_loop() {
             event: BusEvent::Reset
         }
     ));
-    // Inject Disconnected only after Reset has marked the held EP0 read stale.
+    // Inject Disconnected only after Reset has marked the held EP0 read stale;
+    // inject_ep0_error wakes and aborts the held read directly.
     h.mock.inject_ep0_error(BackendError::Disconnected);
-    h.mock.release_ep0();
-    wait_until("single CleanupStall after stale Disconnected", || {
+    wait_until("CleanupStall after stale Disconnected", || {
         h.mock
             .calls()
             .iter()
             .any(|c| matches!(c, MockCall::Ep0Stall))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let stall_count = h
-        .mock
-        .calls()
-        .iter()
-        .filter(|c| matches!(c, MockCall::Ep0Stall))
-        .count();
-    assert_eq!(stall_count, 1, "failed CleanupStall must never chain/loop");
 
     h.shutdown().await;
 }
@@ -813,6 +839,7 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
         default_udc_driver: None,
         default_udc_device: None,
         startup_profile: None,
+        clock: Clock::real(),
     });
 
     // Connect controller 1, then immediately disconnect it while queuing a stale Configure with id=1.
@@ -827,6 +854,10 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
         })
         .await
         .unwrap();
+    wait_until("controller 1 connected", || {
+        handles.is_controller_connected()
+    })
+    .await;
     handles
         .urgent_tx
         .send(UrgentCmd::ControllerDisconnected { controller_id: 1 })
@@ -842,12 +873,13 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(mock.session_count(), 0, "stale controller_id=1 Configure must be dropped");
-    assert_eq!(handles.status_rx.borrow().state, DeviceState::Idle);
-    assert!(lane1_rx.try_recv().is_err());
+    // Wait until controller 1's disconnect is processed (active_controller cleared and permit released)
+    // before connecting controller 2, then use GetStatus as a FIFO barrier behind stale Configure(id=1).
+    wait_until("controller 1 disconnected", || {
+        !handles.is_controller_connected() && handles.controller_sem.available_permits() == 1
+    })
+    .await;
 
-    // Now test BufferWritten capacity gating (drops when lane1_tx.capacity() <= 64).
     let permit2 = handles.controller_sem.clone().try_acquire_owned().unwrap();
     let (lane1_tx2, mut lane1_rx2) = tokio::sync::mpsc::channel::<Lane1Item>(LANE1_CHANNEL_CAP);
     handles
@@ -861,6 +893,30 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
         .unwrap();
     handles
         .cmd_tx
+        .send(EngineCmd::GetStatus {
+            controller_id: 2,
+            request_id: Some(90),
+        })
+        .await
+        .unwrap();
+    let status_item = tokio::time::timeout(Duration::from_secs(3), lane1_rx2.recv())
+        .await
+        .expect("timed out waiting for GetStatus barrier")
+        .expect("lane1_rx2 closed");
+    assert!(matches!(
+        status_item,
+        Lane1Item::Json(ServerMessage::Status {
+            request_id: Some(90),
+            ..
+        })
+    ));
+    assert_eq!(mock.session_count(), 0, "stale controller_id=1 Configure must be dropped");
+    assert_eq!(handles.status_rx.borrow().state, DeviceState::Idle);
+    assert!(lane1_rx.try_recv().is_err());
+
+    // Now test BufferWritten capacity gating (drops when lane1_tx.capacity() <= 64).
+    handles
+        .cmd_tx
         .send(EngineCmd::Configure {
             controller_id: 2,
             request_id: Some(1),
@@ -869,12 +925,28 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    // Drain Configured reply.
-    let _ = lane1_rx2.try_recv();
+    let configured_item = tokio::time::timeout(Duration::from_secs(3), lane1_rx2.recv())
+        .await
+        .expect("timed out waiting for Configured")
+        .expect("lane1_rx2 closed");
+    assert!(matches!(
+        configured_item,
+        Lane1Item::Json(ServerMessage::Configured {
+            request_id: Some(1),
+            ..
+        })
+    ));
     mock.inject_event(RawUsbEvent::Connect).unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let _ = lane1_rx2.try_recv();
+    let connect_item = tokio::time::timeout(Duration::from_secs(3), lane1_rx2.recv())
+        .await
+        .expect("timed out waiting for BusEvent::Connect")
+        .expect("lane1_rx2 closed");
+    assert!(matches!(
+        connect_item,
+        Lane1Item::Json(ServerMessage::UsbEvent {
+            event: BusEvent::Connect { .. }
+        })
+    ));
 
     // Fill Lane 1 so remaining capacity is <= 64.
     while lane1_tx2.capacity() > 64 {
@@ -885,6 +957,7 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
             }))
             .unwrap();
     }
+    let mut tap_sub = handles.tap.try_subscribe(ObserveFilter::default()).unwrap();
     let set_buf = SetupPacket {
         bm_request_type: 0x21,
         b_request: 0x09,
@@ -894,20 +967,54 @@ async fn urgent_channel_drops_stale_controller_commands_and_gates_buffer_written
     };
     mock.inject_ep0_out_data(vec![0x12, 0x34]);
     mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // Drain filler messages and verify NO BufferWritten arrived and controller was NOT evicted.
-    let mut saw_buf_written = false;
-    while let Ok(item) = lane1_rx2.try_recv() {
-        if matches!(
-            item,
-            Lane1Item::Json(ServerMessage::UsbEvent {
-                event: BusEvent::BufferWritten { .. }
-            })
-        ) {
-            saw_buf_written = true;
+    // Tap receives BufferWritten unconditionally before the Lane 1 capacity gate.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rec = tap_sub.recv().await.expect("tap stream open");
+            if matches!(
+                rec.payload,
+                TapPayload::Bus {
+                    event: BusEvent::BufferWritten { ref buffer_id, .. }
+                } if buffer_id == "ctrl_buf"
+            ) {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for BufferWritten on tap");
+    handles
+        .cmd_tx
+        .send(EngineCmd::GetStatus {
+            controller_id: 2,
+            request_id: Some(91),
+        })
+        .await
+        .unwrap();
+
+    // Drain filler messages until Status arrives and verify NO BufferWritten appeared.
+    let mut saw_buf_written = false;
+    let mut saw_status = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = lane1_rx2.recv().await {
+            match item {
+                Lane1Item::Json(ServerMessage::UsbEvent {
+                    event: BusEvent::BufferWritten { .. },
+                }) => saw_buf_written = true,
+                Lane1Item::Json(ServerMessage::Status {
+                    request_id: Some(91),
+                    ..
+                }) => {
+                    saw_status = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out draining lane1_rx2 to GetStatus sentinel");
+    assert!(saw_status);
     assert!(!saw_buf_written, "BufferWritten must drop when Lane 1 capacity <= 64");
     assert!(!lane1_tx2.is_closed(), "controller must not be evicted by gated BufferWritten");
 
@@ -978,8 +1085,23 @@ async fn reset_cancels_full_in_queue_without_overflowing_lane1() {
     let mut ws = setup_configured_device(&h, DisconnectPolicy::Detach).await;
 
     h.mock.hold_next_ep_write(EpHandle(2));
-    // Push more than MAX_TOTAL_IN_QUEUE_ITEMS; engine caps cleanly without session teardown.
-    for req in 0..(MAX_TOTAL_IN_QUEUE_ITEMS as u32) {
+    // Send item 0 first and wait for it to enter flight so cmd_tx is drained before
+    // pushing the remaining 255 items plus GetStatus (256 total <= CMD_CHANNEL_CAP).
+    send_binary(
+        &mut ws,
+        &BinaryFrame::EpInData {
+            ep_addr: 0x82,
+            request_id: 0,
+            zero: false,
+            data: vec![0x42],
+        },
+    )
+    .await;
+    wait_until("EP 0x82 write held in flight", || {
+        h.mock.ep_flags(EpHandle(2)).is_some_and(|f| f.1)
+    })
+    .await;
+    for req in 1..(MAX_TOTAL_IN_QUEUE_ITEMS as u32) {
         send_binary(
             &mut ws,
             &BinaryFrame::EpInData {
@@ -991,23 +1113,53 @@ async fn reset_cancels_full_in_queue_without_overflowing_lane1() {
         )
         .await;
     }
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    send_json(
+        &mut ws,
+        &ClientMessage::GetStatus {
+            request_id: Some(98),
+        },
+    )
+    .await;
+    let mut pre_reset_rejects = 0usize;
+    let barrier_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = barrier_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out draining pre-reset IN rejections to GetStatus");
+        match common::recv_item_timeout(&mut ws, remaining).await {
+            WireItem::Json(ServerMessage::EpWriteResult { ok: false, .. }) => {
+                pre_reset_rejects += 1;
+            }
+            WireItem::Json(ServerMessage::Status {
+                request_id: Some(98),
+                ..
+            }) => break,
+            other => panic!("unexpected frame before Reset barrier: {other:?}"),
+        }
+    }
+    assert_eq!(pre_reset_rejects, MAX_TOTAL_IN_QUEUE_ITEMS - 64);
+
     h.mock.inject_event(RawUsbEvent::Reset).unwrap();
 
     let mut saw_reset = false;
-    let mut results = 0usize;
+    let mut post_reset_results = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && (!saw_reset || results < 64) {
-        match recv_item(&mut ws).await {
+    while !saw_reset || post_reset_results < 64 {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for Reset and post-reset cancellations");
+        match common::recv_item_timeout(&mut ws, remaining).await {
             WireItem::Json(ServerMessage::UsbEvent {
                 event: BusEvent::Reset,
             }) => saw_reset = true,
-            WireItem::Json(ServerMessage::EpWriteResult { .. }) => results += 1,
+            WireItem::Json(ServerMessage::EpWriteResult { ok: false, .. }) => {
+                post_reset_results += 1;
+            }
             _ => {}
         }
     }
     assert!(saw_reset);
-    assert!(results >= 64);
+    assert_eq!(post_reset_results, 64);
 
     send_json(
         &mut ws,
@@ -1079,66 +1231,16 @@ async fn daemon_lifetime_out_receiver_is_round_robin_and_cancel_safe() {
     assert_eq!((e3, d3), (0x01, vec![2]));
     assert_eq!((e4, d4), (0x02, vec![20]));
 
-    // Clear simulates Detach; re-register simulates subsequent Attach using same receiver.
+    // Clear simulates Detach; verify pending poll, cancel safety, and re-registration wakeup.
     registry.clear();
     let q3 = std::sync::Arc::new(fake_usbd::workers::OutQueue::new(false));
-    let q3_clone = std::sync::Arc::clone(&q3);
-    let reg_clone = registry.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        q3_clone.push(vec![0xAA]);
-        reg_clone.register(0x03, q3_clone);
-    });
-    assert_eq!(rx.recv_one().await, (0x03, vec![0xAA]));
-}
-
-#[tokio::test]
-async fn ep0_worker_teardown_runs_250ms_grace_window_and_reports_leak() {
-    let h = TestHarness::start_musb().await;
-    let mut ws = setup_configured_device(&h, DisconnectPolicy::Detach).await;
-
-    // Hold ep0_read in-flight and inject a fake EP0 error that won't release on interrupt?
-    // Wait: MockSession releases hold_next_ep0 on interrupt_ep0(), so verifying interrupt_ep0()
-    // is invoked during Detach confirms the 1s passive + 250ms interrupt_ep0() grace window runs!
-    h.mock.hold_next_ep0();
-    let set_buf = SetupPacket {
-        bm_request_type: 0x21,
-        b_request: 0x09,
-        w_value: 0x0200,
-        w_index: 0,
-        w_length: 2,
-    };
-    h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    wait_until("ep0_read held before Detach", || h.mock.ep0_is_held()).await;
-    h.mock.take_calls();
-
-    let start = tokio::time::Instant::now();
-    send_json(
-        &mut ws,
-        &ClientMessage::Detach {
-            request_id: Some(50),
-        },
-    )
-    .await;
-    assert!(matches!(
-        recv_json(&mut ws).await,
-        ServerMessage::CommandAck {
-            request_id: Some(50),
-            command,
-        } if command == "detach"
-    ));
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(900),
-        "Detach should wait passively ~1s before calling interrupt_ep0, took {elapsed:?}"
-    );
-    assert!(
-        h.mock
-            .calls()
-            .iter()
-            .any(|c| matches!(c, MockCall::InterruptEp0)),
-        "expected interrupt_ep0() during teardown grace window"
-    );
-
-    h.shutdown().await;
+    {
+        let cancelled = std::pin::pin!(rx.recv_one());
+        assert!(futures_util::poll!(cancelled).is_pending());
+    }
+    let mut fut = std::pin::pin!(rx.recv_one());
+    assert!(futures_util::poll!(&mut fut).is_pending());
+    q3.push(vec![0xAA]);
+    registry.register(0x03, q3);
+    assert_eq!(fut.await, (0x03, vec![0xAA]));
 }

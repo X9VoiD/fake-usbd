@@ -1,17 +1,15 @@
 mod common;
 
-use std::time::Duration;
-
 use common::{
-    TestHarness, WireItem, bulk_and_int_profile, recv_binary, recv_item, recv_json, send_binary,
-    send_json, wait_until,
+    TestHarness, WireItem, bulk_and_int_profile, recv_binary, recv_item, recv_json, recv_tap_until,
+    send_binary, send_json, wait_until,
 };
 use fake_usbd::backend::mock::MockCall;
 use fake_usbd::backend::{BackendError, EpHandle, RawUsbEvent, UdcEntry};
 use fake_usbd_protocol::{
     BinaryFrame, BusEvent, ClientMessage, ClientRole, DeviceState, DisconnectPolicy, ErrorCode,
-    HexBytes, ServerMessage, SetupPacket, USB_DT_DEVICE, USB_REQ_GET_DESCRIPTOR,
-    USB_REQ_SET_CONFIGURATION,
+    HexBytes, ObserveFilter, ServerMessage, SetupPacket, TapPayload, USB_DT_DEVICE,
+    USB_REQ_GET_DESCRIPTOR, USB_REQ_SET_CONFIGURATION,
 };
 use futures_util::SinkExt;
 use tokio_tungstenite::tungstenite::Message;
@@ -240,6 +238,9 @@ async fn full_lifecycle_enum_bulk_int_zlp_and_reset_preserves_resolved_endpoints
 async fn keep_attached_out_workers_inherit_client_detached_after_reset() {
     let profile = bulk_and_int_profile(DisconnectPolicy::KeepAttached);
     let h = TestHarness::start_with_startup_attach(profile).await;
+    let (mut obs, _) = h
+        .connect_observer_with_filter(ObserveFilter::default())
+        .await;
 
     // No controller connected: Connect -> Reset -> SET_CONFIGURATION(1).
     h.mock.inject_event(RawUsbEvent::Connect).unwrap();
@@ -251,7 +252,10 @@ async fn keep_attached_out_workers_inherit_client_detached_after_reset() {
         w_length: 0,
     };
     h.mock.inject_event(RawUsbEvent::Reset).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = recv_tap_until(&mut obs, |r| {
+        matches!(&r.payload, TapPayload::Bus { event: BusEvent::Reset })
+    })
+    .await;
     h.mock.inject_event(RawUsbEvent::Control(set_cfg1)).unwrap();
     wait_until("ep_enable after reset while detached", || {
         h.mock.ep_flags(EpHandle(3)).is_some_and(|(en, _, _, _)| en)
@@ -260,7 +264,20 @@ async fn keep_attached_out_workers_inherit_client_detached_after_reset() {
 
     // Inject OUT packet while detached: must stay parked (not dequeued to any client yet).
     h.mock.inject_out_packet(0x02, vec![1, 2, 3, 4]);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until("ep 0x02 OUT worker parked while detached", || {
+        h.handles.out_rx.is_parked(0x02) == Some(true)
+    })
+    .await;
+    assert!(
+        !h.mock.calls().iter().any(|c| matches!(
+            c,
+            MockCall::EpRead {
+                handle: EpHandle(3),
+                ..
+            }
+        )),
+        "detached OUT worker must not call ep_read before controller connects"
+    );
 
     // Connect a controller now; it must immediately receive the retained OUT packet.
     let (mut ws, welcome) = h.connect_controller().await;

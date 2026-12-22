@@ -11,6 +11,7 @@ use fake_usbd_protocol::{
 use tokio::sync::{Notify, mpsc};
 
 use crate::backend::{BackendError, EpHandle, GadgetSession, RawUsbEvent};
+use crate::clock::{Clock, ClockInstant, WakeTarget};
 use crate::tap::TapHub;
 
 pub const EVENT_CHANNEL_CAP: usize = 64;
@@ -114,19 +115,28 @@ pub fn compute_out_transfer_len(transfer: EpTransfer, w_max_packet_size: u16) ->
     Some(len)
 }
 
+struct ExitedState(Mutex<bool>, Condvar);
+
+impl WakeTarget for ExitedState {
+    fn wake(&self) {
+        let _guard = lock_unpoisoned(&self.0);
+        self.1.notify_all();
+    }
+}
+
 /// Shared flag signaled automatically when a worker OS thread exits (including on panic).
 #[derive(Clone)]
 pub struct ExitedFlag {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<ExitedState>,
 }
 
 pub struct ExitedSignal {
-    inner: Arc<(Mutex<bool>, Condvar)>,
+    inner: Arc<ExitedState>,
 }
 
 impl ExitedFlag {
     pub fn pair() -> (Self, ExitedSignal) {
-        let inner = Arc::new((Mutex::new(false), Condvar::new()));
+        let inner = Arc::new(ExitedState(Mutex::new(false), Condvar::new()));
         (
             Self {
                 inner: Arc::clone(&inner),
@@ -157,6 +167,21 @@ impl ExitedFlag {
                 return true;
             }
         }
+    }
+
+    pub fn wait_timeout_with_clock(&self, clock: &Clock, timeout: Duration) -> bool {
+        self.wait_until_with_clock(clock, clock.now() + timeout)
+    }
+
+    pub fn wait_until_with_clock(&self, clock: &Clock, deadline: ClockInstant) -> bool {
+        let guard = lock_unpoisoned(&self.inner.0);
+        if *guard {
+            return true;
+        }
+        let (guard, exited) =
+            clock.wait_condvar_until(&self.inner.1, guard, deadline, &self.inner, |flag| *flag);
+        drop(guard);
+        exited
     }
 }
 
@@ -316,11 +341,15 @@ type Ep0Slot = Arc<(Mutex<(Option<Ep0Cmd>, bool)>, Condvar)>;
 pub struct Ep0Worker {
     slot: Ep0Slot,
     exited: ExitedFlag,
+    clock: Clock,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Ep0Worker {
-    pub fn spawn(session: Arc<dyn GadgetSession>) -> (Self, mpsc::UnboundedReceiver<Ep0Done>) {
+    pub fn spawn(
+        session: Arc<dyn GadgetSession>,
+        clock: Clock,
+    ) -> (Self, mpsc::UnboundedReceiver<Ep0Done>) {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let slot = Arc::new((Mutex::new((None::<Ep0Cmd>, false)), Condvar::new()));
         let slot_clone = Arc::clone(&slot);
@@ -400,6 +429,7 @@ impl Ep0Worker {
             Self {
                 slot,
                 exited,
+                clock,
                 thread: Some(thread),
             },
             done_rx,
@@ -447,14 +477,17 @@ impl Ep0Worker {
             self.slot.1.notify_all();
         }
 
-        if self.exited.wait_timeout(EP0_TEARDOWN_PASSIVE_WAIT) {
+        if self
+            .exited
+            .wait_timeout_with_clock(&self.clock, EP0_TEARDOWN_PASSIVE_WAIT)
+        {
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
             }
             return true;
         }
 
-        let deadline = Instant::now() + EP0_TEARDOWN_GRACE_WAIT;
+        let deadline = self.clock.now() + EP0_TEARDOWN_GRACE_WAIT;
         loop {
             if self.exited.is_exited() {
                 if let Some(handle) = self.thread.take() {
@@ -462,13 +495,16 @@ impl Ep0Worker {
                 }
                 return true;
             }
-            let now = Instant::now();
+            let now = self.clock.now();
             if now >= deadline {
                 break;
             }
             session.interrupt_ep0();
-            let wait = (deadline - now).min(INTERRUPT_POLL_INTERVAL);
-            if self.exited.wait_timeout(wait) {
+            let poll_deadline = (now + INTERRUPT_POLL_INTERVAL).min(deadline);
+            if self
+                .exited
+                .wait_until_with_clock(&self.clock, poll_deadline)
+            {
                 if let Some(handle) = self.thread.take() {
                     let _ = handle.join();
                 }
@@ -646,6 +682,12 @@ pub struct OutPacketReceiver {
 }
 
 impl OutPacketReceiver {
+    pub fn is_parked(&self, ep_addr: u8) -> Option<bool> {
+        let inner = lock_unpoisoned(&self.inner);
+        let (_, queue) = inner.queues.iter().find(|(addr, _)| *addr == ep_addr)?;
+        Some(lock_unpoisoned(&queue.inner).flags.parked)
+    }
+
     /// Cancel-safely waits for and pops one `OUT` packet round-robin across active
     /// queues, waking the producing `OUT` worker's condvar after decrementing bytes.
     pub async fn recv_one(&mut self) -> (u8, Vec<u8>) {
@@ -1267,7 +1309,7 @@ fn fail_remaining_in_queue(
         drained
     };
     for item in drained {
-        let _ = emit_in_done(
+            let _ = emit_in_done(
             in_done_tx,
             tap,
             InDone {
@@ -1281,5 +1323,188 @@ fn fail_remaining_in_queue(
                 is_fatal: false,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::backend::EpInfo;
+
+    struct StuckInterruptIgnoringEp0 {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+        interrupt_calls: AtomicUsize,
+        interrupt_notify: Condvar,
+    }
+
+    impl StuckInterruptIgnoringEp0 {
+        fn new() -> Self {
+            Self {
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+                interrupt_calls: AtomicUsize::new(0),
+                interrupt_notify: Condvar::new(),
+            }
+        }
+
+        fn wait_entered(&self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut flag = lock_unpoisoned(&self.entered.0);
+            while !*flag {
+                let now = Instant::now();
+                assert!(now < deadline, "timed out waiting for stuck ep0_read entry");
+                flag = wait_timeout_unpoisoned(
+                    &self.entered.1,
+                    flag,
+                    deadline.saturating_duration_since(now),
+                )
+                .0;
+            }
+        }
+
+        fn wait_interrupt_calls(&self, min_calls: usize, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut flag = lock_unpoisoned(&self.release.0);
+            while self.interrupt_calls.load(Ordering::Acquire) < min_calls {
+                let now = Instant::now();
+                assert!(
+                    now < deadline,
+                    "timed out waiting for interrupt_ep0 count >= {min_calls}"
+                );
+                flag = wait_timeout_unpoisoned(
+                    &self.interrupt_notify,
+                    flag,
+                    deadline.saturating_duration_since(now),
+                )
+                .0;
+            }
+        }
+
+        fn release_thread(&self) {
+            let mut done = lock_unpoisoned(&self.release.0);
+            *done = true;
+            self.release.1.notify_all();
+        }
+    }
+
+    impl GadgetSession for StuckInterruptIgnoringEp0 {
+        fn eps_info(&self) -> Result<Vec<EpInfo>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn configure(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn vbus_draw(&self, _units_2ma: u8) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn fetch_event(&self) -> Result<RawUsbEvent, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep0_write(&self, _data: &[u8], _zero: bool) -> Result<usize, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep0_read(&self, _max_len: usize) -> Result<Vec<u8>, BackendError> {
+            {
+                let mut entered = lock_unpoisoned(&self.entered.0);
+                *entered = true;
+                self.entered.1.notify_all();
+            }
+            let mut done = lock_unpoisoned(&self.release.0);
+            while !*done {
+                done = wait_unpoisoned(&self.release.1, done);
+            }
+            Err(BackendError::Interrupted)
+        }
+        fn ep0_stall(&self) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_enable(&self, _desc_9b: &[u8; 9]) -> Result<EpHandle, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_disable(&self, _handle: EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_read(&self, _handle: EpHandle, _max_len: usize) -> Result<Vec<u8>, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_write(
+            &self,
+            _handle: EpHandle,
+            _data: &[u8],
+            _zero: bool,
+        ) -> Result<usize, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_set_halt(&self, _handle: EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_clear_halt(&self, _handle: EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_set_wedge(&self, _handle: EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn interrupt_waiters(&self) {}
+        fn interrupt_ep(&self, _handle: EpHandle) {}
+        fn interrupt_ep0(&self) {
+            let _guard = lock_unpoisoned(&self.release.0);
+            self.interrupt_calls.fetch_add(1, Ordering::Release);
+            self.interrupt_notify.notify_all();
+        }
+    }
+
+    #[test]
+    fn ep0_worker_teardown_passive_grace_and_leak_report() {
+        let (clock, manual) = Clock::manual();
+        let session = Arc::new(StuckInterruptIgnoringEp0::new());
+        let session_dyn: Arc<dyn GadgetSession> = Arc::clone(&session) as Arc<dyn GadgetSession>;
+        let (worker, done_rx) = Ep0Worker::spawn(Arc::clone(&session_dyn), clock);
+
+        worker
+            .submit(Ep0Cmd::ReadOut {
+                setup_gen: 1,
+                max_len: 2,
+            })
+            .unwrap();
+        session.wait_entered(Duration::from_secs(3));
+
+        let session_teardown = Arc::clone(&session_dyn);
+        let teardown = thread::spawn(move || {
+            drop(done_rx);
+            worker.stop_and_join(&*session_teardown)
+        });
+
+        struct ReleaseGuard<'a>(&'a StuckInterruptIgnoringEp0);
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_thread();
+            }
+        }
+        let _release_guard = ReleaseGuard(&session);
+
+        manual.wait_for_sync_waiters(1, Duration::from_secs(3));
+        manual.advance(Duration::from_millis(999));
+        assert_eq!(manual.active_waiters(), (1, 0));
+        assert_eq!(session.interrupt_calls.load(Ordering::Acquire), 0);
+        assert!(!teardown.is_finished());
+
+        // Ending the 1 s passive wait enters the 250 ms grace window and retries every 15 ms.
+        manual.advance(Duration::from_millis(1));
+        session.wait_interrupt_calls(1, Duration::from_secs(3));
+        manual.wait_for_sync_waiters(1, Duration::from_secs(3));
+
+        for step in 2..=17usize {
+            manual.advance(Duration::from_millis(15));
+            session.wait_interrupt_calls(step, Duration::from_secs(3));
+            manual.wait_for_sync_waiters(1, Duration::from_secs(3));
+        }
+
+        // 1000 + 16*15 = 1240 ms elapsed; final 10 ms expires the 250 ms grace window and leaks.
+        manual.advance(Duration::from_millis(10));
+        assert!(!teardown.join().unwrap());
+        assert_eq!(session.interrupt_calls.load(Ordering::Acquire), 17);
     }
 }

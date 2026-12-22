@@ -6,81 +6,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
-    TestHarness, WsClient, bulk_and_int_profile, recv_binary, recv_json, send_binary, send_json,
-    wait_until,
+    TestHarness, WsClient, bulk_and_int_profile, recv_binary, recv_json, recv_tap_raw,
+    recv_tap_until, send_binary, send_json, wait_until,
 };
 use fake_usbd::backend::mock::{MockBackend, MockCall, MockController};
 use fake_usbd::backend::{
     BackendError, EpHandle, EpInfo, GadgetSession, RawUsbEvent, UdcEntry, UsbBackend,
 };
+use fake_usbd::clock::Clock;
 use fake_usbd::engine::{self, CMD_CHANNEL_CAP, EngineConfig};
 use fake_usbd::server::{self, OBSERVER_MAX_TOTAL, ServerConfig};
 use fake_usbd::tap::{TAP_MAX_SUBSCRIBERS, TAP_QUEUE_CAP};
 use fake_usbd_protocol::{
     BinaryFrame, BusEvent, ClientMessage, ClientRole, CommandTapDetail, DisconnectPolicy,
     Ep0Outcome, Ep0ReplyAction, Ep0ReplyKind, Ep0SetupAction, Ep0Source, ErrorCode, HexBytes,
-    MAX_TAP_PAYLOAD_BYTES, MAX_TAP_STRING_BYTES, MAX_WS_MESSAGE_BYTES, ObserveCategory,
-    ObserveFilter, PROTOCOL_VERSION, ServerMessage, TapPayload, TapRecord, USB_DIR_IN,
-    USB_REQ_GET_DESCRIPTOR, USB_REQ_SET_CONFIGURATION, UsbSpeed,
+    MAX_TAP_PAYLOAD_BYTES, MAX_TAP_STRING_BYTES, ObserveCategory, ObserveFilter, PROTOCOL_VERSION,
+    ServerMessage, TapPayload, USB_DIR_IN, USB_REQ_GET_DESCRIPTOR,
+    USB_REQ_SET_CONFIGURATION, UsbSpeed,
 };
 use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-
-async fn recv_tap_until<F>(ws: &mut WsClient, pred: F) -> TapRecord
-where
-    F: Fn(&TapRecord) -> bool,
-{
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .expect("timed out waiting for matching tap record");
-        let msg = tokio::time::timeout(remaining, ws.next())
-            .await
-            .expect("timed out waiting for WS frame")
-            .expect("WS stream ended")
-            .expect("WS error");
-        match msg {
-            Message::Text(text) => {
-                assert!(
-                    text.len() < MAX_WS_MESSAGE_BYTES,
-                    "observer frame length {} exceeded MAX_WS_MESSAGE_BYTES",
-                    text.len()
-                );
-                let parsed: ServerMessage = serde_json::from_str(&text).expect("parse JSON");
-                if let ServerMessage::Tap { record } = parsed
-                    && pred(&record)
-                {
-                    return record;
-                }
-            }
-            Message::Ping(_) | Message::Pong(_) => continue,
-            other => panic!("unexpected frame on observer socket: {other:?}"),
-        }
-    }
-}
-
-async fn recv_tap_raw(ws: &mut WsClient) -> (String, TapRecord) {
-    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .expect("timed out waiting for tap")
-        .expect("stream ended")
-        .expect("WS error");
-    match msg {
-        Message::Text(text) => {
-            let text_str = text.to_string();
-            let parsed: ServerMessage = serde_json::from_str(&text_str).expect("parse JSON");
-            match parsed {
-                ServerMessage::Tap { record } => (text_str, record),
-                other => panic!("expected tap message, got {other:?}"),
-            }
-        }
-        other => panic!("expected text frame, got {other:?}"),
-    }
-}
 
 async fn assert_no_tap_for(ws: &mut WsClient, dur: Duration) {
     let res = tokio::time::timeout(dur, async {
@@ -112,6 +60,7 @@ async fn start_auth_server(token: &str) -> (std::net::SocketAddr, oneshot::Sende
         default_udc_driver: None,
         default_udc_device: None,
         startup_profile: None,
+        clock: Clock::real(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -119,6 +68,8 @@ async fn start_auth_server(token: &str) -> (std::net::SocketAddr, oneshot::Sende
     let config = ServerConfig {
         auth_token: Some(token.to_owned()),
         engine: handles,
+        clock: Clock::real(),
+        pre_auth_active: None,
     };
     let server_task = tokio::spawn(async move {
         let _ = server::serve(listener, config, async {
@@ -559,7 +510,15 @@ async fn plain_observer_gets_no_tap_and_tapping_observer_keeps_readonly_rpc() {
     )
     .await;
     let _ = recv_json(&mut ctrl).await;
-    assert_no_tap_for(&mut tap, Duration::from_millis(120)).await;
+    // Emit a synchronous sentinel directly into the tap after both replies returned;
+    // any unexpected Command tap record from GetStatus/ListUdcs must precede it.
+    harness.handles.tap.emit_ep_out(0x02, &[]);
+    let (_, sentinel) = recv_tap_raw(&mut tap).await;
+    assert!(
+        matches!(&sentinel.payload, TapPayload::EpOutData { ep_addr: 0x02, .. }),
+        "GetStatus/ListUdcs must not emit Command tap records, got {:?}",
+        sentinel.payload
+    );
 
     harness.shutdown().await;
 }
@@ -833,7 +792,7 @@ async fn captures_ep0_builtin_forward_reply_fallback_stale_and_deferred_dropped(
             > vbus_zeros_before
     })
     .await;
-    harness.mock.release_ep0();
+    assert!(harness.mock.release_ep0());
     let _ = recv_tap_until(&mut obs, |r| {
         matches!(
             &r.payload,
@@ -885,10 +844,26 @@ async fn captures_buffer_written_while_detached_and_in_flight_out_after_disconne
 
     // A second OUT packet injected while still detached must not be read (worker stays parked
     // under keep_attached to preserve NAK backpressure).
+    let ep_reads_before = harness
+        .mock
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, MockCall::EpRead { handle, .. } if *handle == ep02))
+        .count();
     harness
         .mock
         .inject_out_packet(0x02, vec![0xCA, 0xFE, 0xBA, 0xBE]);
-    assert_no_tap_for(&mut obs, Duration::from_millis(80)).await;
+    wait_until("ep 0x02 OUT worker parked while detached", || {
+        harness.handles.out_rx.is_parked(0x02) == Some(true)
+    })
+    .await;
+    let ep_reads_after = harness
+        .mock
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, MockCall::EpRead { handle, .. } if *handle == ep02))
+        .count();
+    assert_eq!(ep_reads_after, ep_reads_before);
 
     // Control OUT buffer write with notify_on_write: true while detached -> BusEvent::BufferWritten captured.
     let set_buf = MockController::control_setup(0x21, 0x09, 0x0200, 0, 4);
@@ -898,6 +873,10 @@ async fn captures_buffer_written_while_detached_and_in_flight_out_after_disconne
         .inject_event(RawUsbEvent::Control(set_buf))
         .unwrap();
     let _ = recv_tap_until(&mut obs, |r| {
+        assert!(
+            !matches!(&r.payload, TapPayload::EpOutData { ep_addr: 0x02, .. }),
+            "detached OUT worker must not read second packet before BufferWritten"
+        );
         matches!(
             &r.payload,
             TapPayload::Bus {
@@ -1281,9 +1260,8 @@ async fn cmd_tx_full_emits_ep_in_and_mutating_command_busy_only() {
     )
     .await;
     let _ = recv_json(&mut ctrl).await;
-    assert_no_tap_for(&mut obs, Duration::from_millis(80)).await;
 
-    // Send mutating UpdateBuffer while full -> Command + CommandResult(Busy).
+    // Send mutating UpdateBuffer while full -> next tap record is Command (GetStatus emitted none).
     send_json(
         &mut ctrl,
         &ClientMessage::UpdateBuffer {
@@ -1294,17 +1272,19 @@ async fn cmd_tx_full_emits_ep_in_and_mutating_command_busy_only() {
     )
     .await;
     let _ = recv_json(&mut ctrl).await;
-    let _ = recv_tap_until(&mut obs, |r| {
+    let (_, next_cmd) = recv_tap_raw(&mut obs).await;
+    assert!(
         matches!(
-            &r.payload,
+            &next_cmd.payload,
             TapPayload::Command {
                 command,
                 request_id: Some(202),
                 detail: CommandTapDetail::UpdateBuffer { buffer_id, data_len: 1, .. },
             } if command == "update_buffer" && buffer_id == "ctrl_buf"
-        )
-    })
-    .await;
+        ),
+        "GetStatus must not emit Command tap while queue full, got {:?}",
+        next_cmd.payload
+    );
     let _ = recv_tap_until(&mut obs, |r| {
         matches!(
             &r.payload,
@@ -1382,7 +1362,10 @@ async fn cancelled_mid_attach_emits_terminal_command_result() {
 
     // Disconnect controller while PrecheckConfigure is still running.
     drop(ctrl);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until("controller disconnect processed", || {
+        !harness.handles.is_controller_connected()
+    })
+    .await;
     release.notify_one();
 
     let rec = recv_tap_until(&mut obs, |r| {
@@ -1595,8 +1578,28 @@ async fn simultaneous_observers_get_independent_filtered_streams() {
         }
     }
 
-    assert_no_tap_for(&mut obs_out, Duration::from_millis(80)).await;
-    assert_no_tap_for(&mut obs_meta, Duration::from_millis(80)).await;
+    // Emit category-matching sentinels so any cross-leaked record would arrive first.
+    harness.handles.tap.emit_ep_out(0x04, &[0xFE]);
+    let (_, out_sentinel) = recv_tap_raw(&mut obs_out).await;
+    assert!(
+        matches!(&out_sentinel.payload, TapPayload::EpOutData { ep_addr: 0x04, .. }),
+        "obs_out received cross-leaked record before sentinel: {:?}",
+        out_sentinel.payload
+    );
+
+    let sentinel_setup = MockController::control_setup(USB_DIR_IN, USB_REQ_GET_DESCRIPTOR, 0x0200, 0, 9);
+    harness.handles.tap.emit_ep0_setup(
+        9_999,
+        sentinel_setup,
+        Ep0Source::Builtin,
+        Ep0SetupAction::WriteIn,
+    );
+    let (_, meta_sentinel) = recv_tap_raw(&mut obs_meta).await;
+    assert!(
+        matches!(&meta_sentinel.payload, TapPayload::Ep0Setup { tx_id: 9_999, .. }),
+        "obs_meta received cross-leaked record before sentinel: {:?}",
+        meta_sentinel.payload
+    );
 
     drop(obs_out);
     drop(obs_meta);
@@ -1619,24 +1622,26 @@ async fn slow_observer_overflow_emits_dropped_without_stalling_healthy_or_burnin
         .await;
 
     let total = TAP_QUEUE_CAP + 40;
-    let tap = harness.handles.tap.clone();
     let payload = vec![0x5A; 8 * 1024];
 
-    // Flood while healthy actively drains and slow does not read at all.
-    let producer = tokio::spawn(async move {
-        for _ in 0..total {
-            tap.emit_ep_out(0x02, &payload);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
-
+    // Emit and drain healthy in batches of 128 (128 * (8192 + 256) < TAP_QUEUE_MAX_BYTES)
+    // so healthy never overflows its tap queue. Deterministic queue-overflow coverage
+    // lives in tap.rs unit tests because the slow observer reads over a live loopback TCP socket.
+    const BATCH_SIZE: usize = 128;
     let mut healthy_seqs = Vec::with_capacity(total);
-    for _ in 0..total {
-        let (_, rec) = recv_tap_raw(&mut healthy).await;
-        assert!(matches!(rec.payload, TapPayload::EpOutData { .. }));
-        healthy_seqs.push(rec.seq);
+    let mut emitted = 0usize;
+    while emitted < total {
+        let count = (total - emitted).min(BATCH_SIZE);
+        for _ in 0..count {
+            harness.handles.tap.emit_ep_out(0x02, &payload);
+        }
+        for _ in 0..count {
+            let (_, rec) = recv_tap_raw(&mut healthy).await;
+            assert!(matches!(rec.payload, TapPayload::EpOutData { .. }));
+            healthy_seqs.push(rec.seq);
+        }
+        emitted += count;
     }
-    producer.await.unwrap();
 
     // Healthy observer saw contiguous global sequence numbers with zero drops.
     let expected: Vec<u64> = (1..=(total as u64)).collect();

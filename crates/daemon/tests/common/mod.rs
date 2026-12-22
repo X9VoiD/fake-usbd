@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use fake_usbd::backend::mock::{MockBackend, MockController};
 use fake_usbd::backend::{EpInfo, UdcEntry, UsbBackend};
+use fake_usbd::clock::Clock;
 use fake_usbd::engine::{self, EngineConfig, EngineHandles};
 use fake_usbd::server::{self, ServerConfig};
 use fake_usbd_protocol::{
     BinaryFrame, ClientMessage, ConfigDescriptorInput, ControlAction, ControlRule, DescriptorSpec,
     DeviceDescriptorInput, DeviceProfile, DisconnectPolicy, EndpointAddressSpec, EpTransfer,
-    FallbackAction, HexBytes, InterfaceSpec, ObserveFilter, PROTOCOL_VERSION, ServerMessage,
-    SetupMatcher, StringsSpec, UsbSpeed,
+    FallbackAction, HexBytes, InterfaceSpec, MAX_WS_MESSAGE_BYTES, ObserveFilter, PROTOCOL_VERSION,
+    ServerMessage, SetupMatcher, StringsSpec, TapRecord, UsbSpeed,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -66,6 +67,7 @@ impl TestHarness {
             default_udc_driver: None,
             default_udc_device: None,
             startup_profile,
+            clock: Clock::real(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -73,6 +75,8 @@ impl TestHarness {
         let config = ServerConfig {
             auth_token: None,
             engine: handles.clone(),
+            clock: Clock::real(),
+            pre_auth_active: None,
         };
         let server_task = tokio::spawn(async move {
             let _ = server::serve(listener, config, async {
@@ -98,6 +102,7 @@ impl TestHarness {
             default_udc_driver: None,
             default_udc_device: None,
             startup_profile: Some((profile, compiled.descriptors, compiled.warnings)),
+            clock: Clock::real(),
         });
         handles.attach_startup().await.expect("attach startup");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -106,6 +111,8 @@ impl TestHarness {
         let config = ServerConfig {
             auth_token: None,
             engine: handles.clone(),
+            clock: Clock::real(),
+            pre_auth_active: None,
         };
         let server_task = tokio::spawn(async move {
             let _ = server::serve(listener, config, async {
@@ -189,6 +196,7 @@ impl TestHarness {
     }
 }
 
+#[derive(Debug)]
 pub enum WireItem {
     Json(ServerMessage),
     Binary(BinaryFrame),
@@ -396,6 +404,66 @@ pub fn bulk_and_int_profile(policy: DisconnectPolicy) -> DeviceProfile {
             fallback: FallbackAction::Stall,
         },
         initial_buffers,
+    }
+}
+
+pub async fn recv_tap_until<F>(ws: &mut WsClient, pred: F) -> TapRecord
+where
+    F: Fn(&TapRecord) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for matching tap record");
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("timed out waiting for WS frame")
+            .expect("WS stream ended")
+            .expect("WS error");
+        match msg {
+            Message::Text(text) => {
+                assert!(
+                    text.len() < MAX_WS_MESSAGE_BYTES,
+                    "observer frame length {} exceeded MAX_WS_MESSAGE_BYTES",
+                    text.len()
+                );
+                let parsed: ServerMessage = serde_json::from_str(&text).expect("parse JSON");
+                if let ServerMessage::Tap { record } = parsed
+                    && pred(&record)
+                {
+                    return record;
+                }
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected frame on observer socket: {other:?}"),
+        }
+    }
+}
+
+pub async fn recv_tap_raw(ws: &mut WsClient) -> (String, TapRecord) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for tap");
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("timed out waiting for tap")
+            .expect("stream ended")
+            .expect("WS error");
+        match msg {
+            Message::Text(text) => {
+                let text_str = text.to_string();
+                let parsed: ServerMessage = serde_json::from_str(&text_str).expect("parse JSON");
+                match parsed {
+                    ServerMessage::Tap { record } => return (text_str, record),
+                    other => panic!("expected Tap message, got {other:?}"),
+                }
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected text frame on observer socket, got {other:?}"),
+        }
     }
 }
 

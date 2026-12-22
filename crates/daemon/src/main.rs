@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use fake_usbd::backend::UsbBackend;
+use fake_usbd::clock::Clock;
 use fake_usbd::engine::{self, EngineConfig};
 use fake_usbd::server::{self, ServerConfig};
 use fake_usbd_protocol::{DeviceProfile, DisconnectPolicy, MAX_WS_MESSAGE_BYTES};
@@ -158,6 +159,7 @@ async fn run_daemon(cli: Cli) -> ExitCode {
         default_udc_driver: cli.udc_driver,
         default_udc_device: cli.udc_device,
         startup_profile,
+        clock: Clock::real(),
     });
 
     if cli.attach_on_start
@@ -181,6 +183,8 @@ async fn run_daemon(cli: Cli) -> ExitCode {
         ServerConfig {
             auth_token: cli.auth_token,
             engine: engine_handles,
+            clock: Clock::real(),
+            pre_auth_active: None,
         },
         shutdown_signal(),
     )

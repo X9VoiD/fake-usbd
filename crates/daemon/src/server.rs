@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use crate::clock::Clock;
 use crate::engine::{EngineCmd, EngineHandles, LANE1_CHANNEL_CAP, Lane1Item, UrgentCmd};
 use crate::tap::TapSubscription;
 use crate::workers::OutPacketReceiver;
@@ -38,6 +40,11 @@ const LANE1_BATCH_LIMIT: usize = 8;
 pub struct ServerConfig {
     pub auth_token: Option<String>,
     pub engine: EngineHandles,
+    pub clock: Clock,
+    /// Optional active pre-auth connection count. Because decrements run after
+    /// releasing `per_ip` and `permit`, the value can transiently exceed the cap
+    /// under concurrent connect/disconnect churn; `0` implies all slots are free.
+    pub pre_auth_active: Option<Arc<AtomicUsize>>,
 }
 
 #[derive(Clone)]
@@ -78,13 +85,15 @@ pub fn verify_token(expected_digest: &[u8; 32], candidate: &str) -> bool {
 struct PreAuthTracker {
     sem: Arc<Semaphore>,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
+    active_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl PreAuthTracker {
-    fn new() -> Self {
+    fn new(active_counter: Option<Arc<AtomicUsize>>) -> Self {
         Self {
             sem: Arc::new(Semaphore::new(PRE_AUTH_MAX_TOTAL)),
             per_ip: Mutex::new(HashMap::new()),
+            active_counter,
         }
     }
 
@@ -98,11 +107,14 @@ impl PreAuthTracker {
                 return None;
             }
             *count += 1;
+            if let Some(counter) = self.active_counter.as_ref() {
+                counter.fetch_add(1, Ordering::Release);
+            }
         }
         Some(PreAuthGuard {
             tracker: Arc::clone(self),
             canonical_ip: canonical,
-            _permit: permit,
+            permit: Some(permit),
         })
     }
 }
@@ -110,21 +122,27 @@ impl PreAuthTracker {
 struct PreAuthGuard {
     tracker: Arc<PreAuthTracker>,
     canonical_ip: IpAddr,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for PreAuthGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .tracker
-            .per_ip
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.canonical_ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.canonical_ip);
+        {
+            let mut map = self
+                .tracker
+                .per_ip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&self.canonical_ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.canonical_ip);
+                }
             }
+        }
+        drop(self.permit.take());
+        if let Some(counter) = self.tracker.active_counter.as_ref() {
+            counter.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -143,7 +161,8 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let auth = AuthState::new(config.auth_token.as_deref());
     let engine = config.engine;
-    let pre_auth = Arc::new(PreAuthTracker::new());
+    let pre_auth = Arc::new(PreAuthTracker::new(config.pre_auth_active));
+    let clock = config.clock;
     let observer_sem = Arc::new(Semaphore::new(OBSERVER_MAX_TOTAL));
 
     tokio::pin!(shutdown);
@@ -169,6 +188,7 @@ pub async fn serve(
                 let auth_clone = auth.clone();
                 let engine_clone = engine.clone();
                 let observer_sem_clone = Arc::clone(&observer_sem);
+                let clock_clone = clock.clone();
                 tokio::spawn(async move {
                     handle_connection(
                         stream,
@@ -176,6 +196,7 @@ pub async fn serve(
                         auth_clone,
                         engine_clone,
                         observer_sem_clone,
+                        &clock_clone,
                     )
                     .await;
                 });
@@ -196,27 +217,30 @@ async fn handle_connection(
     auth: AuthState,
     engine: EngineHandles,
     observer_sem: Arc<Semaphore>,
+    clock: &Clock,
 ) {
-    let deadline = Instant::now() + PRE_AUTH_TIMEOUT;
+    let deadline = clock.now() + PRE_AUTH_TIMEOUT;
     let auth_enabled = auth.is_enabled();
 
-    let handshake_res = tokio::time::timeout_at(
-        deadline,
-        accept_hdr_async_with_config(
-            stream,
-            move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-                if !auth_enabled && req.headers().contains_key("origin") {
-                    let mut err_resp =
-                        ErrorResponse::new(Some("Origin header rejected without authentication".to_owned()));
-                    *err_resp.status_mut() = StatusCode::FORBIDDEN;
-                    return Err(err_resp);
-                }
-                Ok(response)
-            },
-            Some(ws_config()),
-        ),
-    )
-    .await;
+    let handshake_res = clock
+        .timeout_at(
+            deadline,
+            accept_hdr_async_with_config(
+                stream,
+                move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                    if !auth_enabled && req.headers().contains_key("origin") {
+                        let mut err_resp = ErrorResponse::new(Some(
+                            "Origin header rejected without authentication".to_owned(),
+                        ));
+                        *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                        return Err(err_resp);
+                    }
+                    Ok(response)
+                },
+                Some(ws_config()),
+            ),
+        )
+        .await;
 
     let mut ws = match handshake_res {
         Ok(Ok(ws)) => ws,
@@ -230,7 +254,7 @@ async fn handle_connection(
         }
     };
 
-    let hello_res = tokio::time::timeout_at(deadline, read_hello(&mut ws, &auth)).await;
+    let hello_res = clock.timeout_at(deadline, read_hello(&mut ws, &auth)).await;
     let (read_only, observe) = match hello_res {
         Ok(Some(pair)) => pair,
         Ok(None) => return,

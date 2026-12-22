@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use fake_usbd_protocol::{
@@ -16,6 +16,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::allocator::{self, ResolvedEndpointPlan};
 use crate::backend::{BackendError, EpInfo, GadgetSession, RawUsbEvent, UdcEntry, UsbBackend};
+use crate::clock::Clock;
 use crate::router::{self, Ep0Action, RouteDecision, RouterState};
 use crate::tap::{CommandResultTap, ConfigureCommandTap, Ep0CompleteTap, Ep0ReplyTap, TapHub};
 use crate::workers::{
@@ -124,6 +125,7 @@ pub struct EngineConfig {
     pub default_udc_driver: Option<String>,
     pub default_udc_device: Option<String>,
     pub startup_profile: Option<(DeviceProfile, CompiledDescriptors, Vec<String>)>,
+    pub clock: Clock,
 }
 
 #[derive(Clone)]
@@ -136,11 +138,18 @@ pub struct EngineHandles {
     pub out_rx: OutPacketReceiver,
     pub tap: TapHub,
     next_controller_id: Arc<AtomicU64>,
+    controller_connected: Arc<AtomicBool>,
 }
 
 impl EngineHandles {
     pub fn alloc_controller_id(&self) -> u64 {
         self.next_controller_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Returns whether `active_controller` is currently registered.
+    /// Not cleared by `evict_controller` until `ControllerDisconnected` runs.
+    pub fn is_controller_connected(&self) -> bool {
+        self.controller_connected.load(Ordering::Acquire)
     }
 
     pub async fn attach_startup(&self) -> Result<(), (ErrorCode, String)> {
@@ -197,9 +206,11 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
     };
 
     let (status_tx, status_rx) = watch::channel(initial_status);
+    let controller_connected = Arc::new(AtomicBool::new(false));
 
-    let engine = Engine {
+    let engine = Engine::new(EngineInit {
         backend: config.backend,
+        clock: config.clock,
         default_udc_driver: config.default_udc_driver,
         default_udc_device: config.default_udc_device,
         cmd_rx,
@@ -208,26 +219,8 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
         out_registry,
         tap: tap.clone(),
         state,
-        active_session: None,
-        lifecycle_op: None,
-        session_op: None,
-        active_controller: None,
-        disconnected_holding_permit: None,
-        pending_disconnect_detach: false,
-        pending_shutdown: None,
-        ep0_state: Ep0State::Idle,
-        setup_gen: 0,
-        next_ep0_tx_id: 1,
-        active_ep0_trace: None,
-        next_ep0_req_id: 1,
-        pending_forward: None,
-        pending_ep0_commit: None,
-        deferred_control: None,
-        deferred_control_deadline: None,
-        global_in_items: 0,
-        ep_in_items: BTreeMap::new(),
-        ep_in_bytes: BTreeMap::new(),
-    };
+        controller_connected: Arc::clone(&controller_connected),
+    });
 
     let task = tokio::spawn(engine.run());
 
@@ -240,6 +233,7 @@ pub fn spawn(config: EngineConfig) -> (EngineHandles, tokio::task::JoinHandle<()
         out_rx,
         tap,
         next_controller_id: Arc::new(AtomicU64::new(1)),
+        controller_connected,
     };
 
     (handles, task)
@@ -494,8 +488,9 @@ impl EpControlKind {
     }
 }
 
-struct Engine {
+struct EngineInit {
     backend: Arc<dyn UsbBackend>,
+    clock: Clock,
     default_udc_driver: Option<String>,
     default_udc_device: Option<String>,
     cmd_rx: mpsc::Receiver<EngineCmd>,
@@ -504,6 +499,21 @@ struct Engine {
     out_registry: OutRegistry,
     tap: TapHub,
     state: EngineState,
+    controller_connected: Arc<AtomicBool>,
+}
+
+struct Engine {
+    backend: Arc<dyn UsbBackend>,
+    clock: Clock,
+    default_udc_driver: Option<String>,
+    default_udc_device: Option<String>,
+    cmd_rx: mpsc::Receiver<EngineCmd>,
+    urgent_rx: mpsc::Receiver<UrgentCmd>,
+    status_tx: watch::Sender<fake_usbd_protocol::DaemonStatus>,
+    out_registry: OutRegistry,
+    tap: TapHub,
+    state: EngineState,
+    controller_connected: Arc<AtomicBool>,
     active_session: Option<ActiveSession>,
     lifecycle_op: Option<LifecycleOp>,
     session_op: Option<oneshot::Receiver<SessionOpResult>>,
@@ -526,7 +536,48 @@ struct Engine {
 }
 
 impl Engine {
-    async fn run(mut self) {
+    fn new(init: EngineInit) -> Self {
+        Self {
+            backend: init.backend,
+            clock: init.clock,
+            default_udc_driver: init.default_udc_driver,
+            default_udc_device: init.default_udc_device,
+            cmd_rx: init.cmd_rx,
+            urgent_rx: init.urgent_rx,
+            status_tx: init.status_tx,
+            out_registry: init.out_registry,
+            tap: init.tap,
+            state: init.state,
+            controller_connected: init.controller_connected,
+            active_session: None,
+            lifecycle_op: None,
+            session_op: None,
+            active_controller: None,
+            disconnected_holding_permit: None,
+            pending_disconnect_detach: false,
+            pending_shutdown: None,
+            ep0_state: Ep0State::Idle,
+            setup_gen: 0,
+            next_ep0_tx_id: 1,
+            active_ep0_trace: None,
+            next_ep0_req_id: 1,
+            pending_forward: None,
+            pending_ep0_commit: None,
+            deferred_control: None,
+            deferred_control_deadline: None,
+            global_in_items: 0,
+            ep_in_items: BTreeMap::new(),
+            ep_in_bytes: BTreeMap::new(),
+        }
+    }
+
+    async fn run(self) {
+        let connected = Arc::clone(&self.controller_connected);
+        self.run_loop().await;
+        connected.store(false, Ordering::Release);
+    }
+
+    async fn run_loop(mut self) {
         loop {
             if self.pending_shutdown.is_some()
                 && self.lifecycle_op.is_none()
@@ -911,6 +962,7 @@ impl Engine {
                     lane1_tx: Some(lane1_tx),
                     permit,
                 });
+                self.controller_connected.store(true, Ordering::Release);
                 // Resume any OUT workers parked during KeepAttached disconnect.
                 if let Some(session) = self.active_session.as_ref() {
                     for worker in session.workers.values() {
@@ -938,6 +990,7 @@ impl Engine {
                                 worker.set_client_detached(true);
                             }
                         }
+                        self.controller_connected.store(false, Ordering::Release);
                         drop(ctrl.permit);
                         if self.pending_forward.is_some() {
                             self.apply_pending_forward_fallback();
@@ -960,13 +1013,17 @@ impl Engine {
                                     }
                                 }
                             }
+                            self.controller_connected.store(false, Ordering::Release);
                         } else if self.session_op.is_some() {
                             self.disconnected_holding_permit = Some(ctrl.permit);
                             self.pending_disconnect_detach = true;
+                            self.controller_connected.store(false, Ordering::Release);
                         } else if self.active_session.is_some() {
                             self.disconnected_holding_permit = Some(ctrl.permit);
                             self.start_detach(DetachKind::DisconnectDetach);
+                            self.controller_connected.store(false, Ordering::Release);
                         } else {
+                            self.controller_connected.store(false, Ordering::Release);
                             drop(ctrl.permit);
                         }
                     }
@@ -1817,7 +1874,8 @@ impl Engine {
 
                 if cancel_attach || self.pending_shutdown.is_some() {
                     let (event_reader, event_rx) = EventReader::spawn(Arc::clone(&session));
-                    let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session));
+                    let (ep0_worker, ep0_done_rx) =
+                        Ep0Worker::spawn(Arc::clone(&session), self.clock.clone());
                     let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
                     self.active_session = Some(ActiveSession {
                         session,
@@ -1848,7 +1906,8 @@ impl Engine {
                 }
 
                 let (event_reader, event_rx) = EventReader::spawn(Arc::clone(&session));
-                let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session));
+                let (ep0_worker, ep0_done_rx) =
+                    Ep0Worker::spawn(Arc::clone(&session), self.clock.clone());
                 let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
 
                 self.active_session = Some(ActiveSession {
@@ -4230,13 +4289,14 @@ mod tests {
         // Use a dedicated noop EventReader so no background thread consumes mock events.
         let noop_event_session = Arc::new(NoopEventSession::default());
         let (event_reader, event_rx) = EventReader::spawn(Arc::clone(&noop_event_session) as Arc<dyn GadgetSession>);
-        let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session));
+        let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session), Clock::real());
         let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
         let out_registry = OutRegistry::new();
         let tap = TapHub::new();
 
-        let mut engine = Engine {
+        let mut engine = Engine::new(EngineInit {
             backend: Arc::new(mock_backend),
+            clock: Clock::real(),
             default_udc_driver: None,
             default_udc_device: None,
             cmd_rx,
@@ -4250,40 +4310,24 @@ mod tests {
                 router,
                 status_error: None,
             },
-            active_session: Some(ActiveSession {
-                session: Arc::clone(&session),
-                eps_info,
-                event_reader,
-                event_rx,
-                ep0_worker,
-                ep0_done_rx,
-                in_done_tx,
-                in_done_rx,
-                workers: BTreeMap::new(),
-            }),
-            lifecycle_op: None,
-            session_op: None,
-            active_controller: Some(ControllerSlot {
-                id: 1,
-                lane1_tx: Some(lane1_tx),
-                permit,
-            }),
-            disconnected_holding_permit: None,
-            pending_disconnect_detach: false,
-            pending_shutdown: None,
-            ep0_state: Ep0State::Idle,
-            setup_gen: 0,
-            next_ep0_tx_id: 1,
-            active_ep0_trace: None,
-            next_ep0_req_id: 1,
-            pending_forward: None,
-            pending_ep0_commit: None,
-            deferred_control: None,
-            deferred_control_deadline: None,
-            global_in_items: 0,
-            ep_in_items: BTreeMap::new(),
-            ep_in_bytes: BTreeMap::new(),
-        };
+            controller_connected: Arc::new(AtomicBool::new(true)),
+        });
+        engine.active_session = Some(ActiveSession {
+            session: Arc::clone(&session),
+            eps_info,
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            in_done_tx,
+            in_done_rx,
+            workers: BTreeMap::new(),
+        });
+        engine.active_controller = Some(ControllerSlot {
+            id: 1,
+            lane1_tx: Some(lane1_tx),
+            permit,
+        });
 
         let set_buf = SetupPacket {
             bm_request_type: 0x21,
@@ -4313,9 +4357,7 @@ mod tests {
             } => setup_gen,
             other => panic!("expected in-flight SET_REPORT, got {other:?}"),
         };
-        while !mock.ep0_is_held() {
-            std::thread::yield_now();
-        }
+        assert!(mock.wait_for_ep0_held(Duration::from_secs(3)));
 
         // Second SETUP arriving while ep0_read is in flight must be deferred without overwriting commit state.
         engine.handle_control_event(get_buf);
@@ -4331,7 +4373,7 @@ mod tests {
         );
 
         // Release SET_REPORT, stage GET_REPORT pending state, and complete the first op.
-        mock.release_ep0();
+        assert!(mock.release_ep0());
         let first_done = engine
             .active_session
             .as_mut()
@@ -4363,6 +4405,144 @@ mod tests {
             .unwrap();
         assert!(matches!(second_done.result, Ep0Result::Written(2)));
         assert_eq!(mock.captured_ep0_writes(), vec![(vec![0x77, 0x88], false)]);
+
+        let ActiveSession {
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            ..
+        } = engine.active_session.take().unwrap();
+        drop(event_rx);
+        drop(ep0_done_rx);
+        assert!(event_reader.stop_and_join(&*noop_event_session));
+        assert!(ep0_worker.stop_and_join(&*session));
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_stall_after_stale_disconnected_does_not_loop() {
+        let (mock_backend, mock) = MockBackend::with_musb_hdrc();
+        let udc = mock_backend.list_udcs().unwrap().remove(0);
+        let session = mock_backend.open_session(&udc, UsbSpeed::High).unwrap();
+        let eps_info = session.eps_info().unwrap();
+
+        let profile = buffer_round_trip_profile();
+        let compiled = profile.validate_and_compile().unwrap().descriptors;
+        let router = RouterState::new(&profile);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+        let (_urgent_tx, urgent_rx) = mpsc::channel(URGENT_CHANNEL_CAP);
+        let (status_tx, _status_rx) = watch::channel(fake_usbd_protocol::DaemonStatus::default());
+        let noop_event_session = Arc::new(NoopEventSession::default());
+        let (event_reader, event_rx) =
+            EventReader::spawn(Arc::clone(&noop_event_session) as Arc<dyn GadgetSession>);
+        let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session), Clock::real());
+        let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
+
+        let mut engine = Engine::new(EngineInit {
+            backend: Arc::new(mock_backend),
+            clock: Clock::real(),
+            default_udc_driver: None,
+            default_udc_device: None,
+            cmd_rx,
+            urgent_rx,
+            status_tx,
+            out_registry: OutRegistry::new(),
+            tap: TapHub::new(),
+            state: EngineState {
+                device_state: DeviceState::Attached,
+                loaded_profile: Some(LoadedProfile { profile, compiled }),
+                router,
+                status_error: None,
+            },
+            controller_connected: Arc::new(AtomicBool::new(false)),
+        });
+        engine.active_session = Some(ActiveSession {
+            session: Arc::clone(&session),
+            eps_info,
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            in_done_tx,
+            in_done_rx,
+            workers: BTreeMap::new(),
+        });
+
+        let set_buf = SetupPacket {
+            bm_request_type: 0x21,
+            b_request: 0x09,
+            w_value: 0x0200,
+            w_index: 0,
+            w_length: 2,
+        };
+        mock.hold_next_ep0();
+        mock.inject_ep0_stall_error(BackendError::Failed);
+        mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
+        let _ = session.fetch_event().unwrap();
+        engine.handle_control_event(set_buf);
+        let first_gen = match engine.ep0_state {
+            Ep0State::InFlight {
+                setup_gen,
+                stale: false,
+                is_cleanup: false,
+            } => setup_gen,
+            other => panic!("expected in-flight SET_REPORT, got {other:?}"),
+        };
+        assert!(mock.wait_for_ep0_held(Duration::from_secs(3)));
+
+        // Mark the in-flight operation stale, then complete it with Disconnected.
+        engine.ep0_state = Ep0State::InFlight {
+            setup_gen: first_gen,
+            stale: true,
+            is_cleanup: false,
+        };
+        // inject_ep0_error already wakes and aborts the held ep0_read.
+        mock.inject_ep0_error(BackendError::Disconnected);
+        let first_done = engine
+            .active_session
+            .as_mut()
+            .unwrap()
+            .ep0_done_rx
+            .recv()
+            .await
+            .unwrap();
+        assert!(matches!(
+            first_done.result,
+            Ep0Result::Error(BackendError::Disconnected)
+        ));
+        mock.take_calls();
+        engine.handle_ep0_done(first_done);
+
+        assert!(matches!(
+            engine.ep0_state,
+            Ep0State::InFlight {
+                stale: true,
+                is_cleanup: true,
+                ..
+            }
+        ));
+        let cleanup_done = engine
+            .active_session
+            .as_mut()
+            .unwrap()
+            .ep0_done_rx
+            .recv()
+            .await
+            .unwrap();
+        assert!(cleanup_done.is_cleanup);
+        assert!(matches!(
+            cleanup_done.result,
+            Ep0Result::Error(BackendError::Failed)
+        ));
+        engine.handle_ep0_done(cleanup_done);
+
+        assert_eq!(engine.ep0_state, Ep0State::Idle);
+        let stall_count = mock
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, crate::backend::mock::MockCall::Ep0Stall))
+            .count();
+        assert_eq!(stall_count, 1, "failed CleanupStall must never chain/loop");
 
         let ActiveSession {
             event_reader,
