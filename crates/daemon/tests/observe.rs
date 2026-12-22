@@ -181,6 +181,10 @@ async fn attach_and_configure_device(
             >= 4
     })
     .await;
+    wait_until("SET_CONFIGURATION(1) EP0 status stage complete", || {
+        mock.ep0_pending() == (false, false) && !mock.ep0_in_flight()
+    })
+    .await;
 }
 
 fn find_ep_handle(mock: &MockController, ep_addr: u8) -> fake_usbd::backend::EpHandle {
@@ -780,6 +784,7 @@ async fn captures_ep0_builtin_forward_reply_fallback_stale_and_deferred_dropped(
         matches!(&r.payload, TapPayload::Ep0Setup { setup, .. } if *setup == held_setup)
     })
     .await;
+    wait_until("held EP0 write in flight", || harness.mock.ep0_is_held()).await;
     harness
         .mock
         .inject_event(RawUsbEvent::Control(dropped_setup))
@@ -852,10 +857,18 @@ async fn captures_buffer_written_while_detached_and_in_flight_out_after_disconne
         .await;
     let (mut ctrl, _) = harness.connect_controller().await;
     attach_and_configure_device(&mut ctrl, &harness.mock, DisconnectPolicy::KeepAttached).await;
+    let ep02 = find_ep_handle(&harness.mock, 0x02);
+    wait_until("ep_read on 0x02 in flight", || {
+        harness.mock.ep_flags(ep02).is_some_and(|f| f.1)
+    })
+    .await;
 
     // Disconnect controller under KeepAttached.
     drop(ctrl);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_until("controller disconnect processed", || {
+        harness.handles.controller_sem.available_permits() == 1
+    })
+    .await;
 
     // In-flight ep_read on 0x02 completes while controller is detached -> EpOutData still captured.
     harness

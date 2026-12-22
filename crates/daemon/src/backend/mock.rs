@@ -93,6 +93,8 @@ struct MockSessionState {
     ep0_in_pending: bool,
     ep0_out_pending: bool,
     ep0_in_flight: bool,
+    ep0_held: bool,
+    ep0_release_requested: bool,
     ep0_interrupt_pending: bool,
     hold_next_ep0: bool,
     pending_ep0_errors: VecDeque<BackendError>,
@@ -115,6 +117,8 @@ impl MockSessionState {
             ep0_in_pending: false,
             ep0_out_pending: false,
             ep0_in_flight: false,
+            ep0_held: false,
+            ep0_release_requested: false,
             ep0_interrupt_pending: false,
             hold_next_ep0: false,
             pending_ep0_errors: VecDeque::new(),
@@ -270,16 +274,23 @@ impl GadgetSession for MockSession {
 
         if state.hold_next_ep0 {
             state.hold_next_ep0 = false;
-            while state.ep0_in_flight && !state.ep0_interrupt_pending && !state.closed {
+            state.ep0_held = true;
+            state.ep0_release_requested = false;
+            while state.ep0_in_flight
+                && !state.ep0_release_requested
+                && !state.ep0_interrupt_pending
+                && !state.closed
+            {
                 if let Some(err) = state.pending_ep0_errors.pop_front() {
+                    state.ep0_held = false;
+                    state.ep0_release_requested = false;
                     state.ep0_in_flight = false;
                     return Err(err);
                 }
                 state = wait_unpoisoned(&self.cond, state);
-                if !state.ep0_in_flight {
-                    break;
-                }
             }
+            state.ep0_held = false;
+            state.ep0_release_requested = false;
             if state.ep0_interrupt_pending {
                 state.ep0_interrupt_pending = false;
                 state.ep0_in_flight = false;
@@ -315,16 +326,23 @@ impl GadgetSession for MockSession {
 
         if state.hold_next_ep0 {
             state.hold_next_ep0 = false;
-            while state.ep0_in_flight && !state.ep0_interrupt_pending && !state.closed {
+            state.ep0_held = true;
+            state.ep0_release_requested = false;
+            while state.ep0_in_flight
+                && !state.ep0_release_requested
+                && !state.ep0_interrupt_pending
+                && !state.closed
+            {
                 if let Some(err) = state.pending_ep0_errors.pop_front() {
+                    state.ep0_held = false;
+                    state.ep0_release_requested = false;
                     state.ep0_in_flight = false;
                     return Err(err);
                 }
                 state = wait_unpoisoned(&self.cond, state);
-                if !state.ep0_in_flight {
-                    break;
-                }
             }
+            state.ep0_held = false;
+            state.ep0_release_requested = false;
             if state.ep0_interrupt_pending {
                 state.ep0_interrupt_pending = false;
                 state.ep0_in_flight = false;
@@ -1019,8 +1037,20 @@ impl MockController {
     pub fn release_ep0(&self) {
         let session = self.require_session();
         let mut state = lock_unpoisoned(&session.state);
-        state.ep0_in_flight = false;
+        if state.ep0_held {
+            state.ep0_release_requested = true;
+        }
         session.cond.notify_all();
+    }
+
+    pub fn ep0_is_held(&self) -> bool {
+        let session = self.require_session();
+        lock_unpoisoned(&session.state).ep0_held
+    }
+
+    pub fn ep0_in_flight(&self) -> bool {
+        let session = self.require_session();
+        lock_unpoisoned(&session.state).ep0_in_flight
     }
 
     pub fn hold_next_ep_write(&self, handle: EpHandle) {
@@ -1210,6 +1240,42 @@ mod tests {
         assert_eq!(session.ep0_stall(), Ok(()));
         assert_eq!(controller.ep0_pending(), (false, false));
         assert_eq!(session.ep0_stall(), Err(BackendError::Failed));
+    }
+
+    #[test]
+    fn ep0_hold_tracks_in_flight_until_exit_and_ignores_early_release() {
+        let (backend, controller) = MockBackend::with_musb_hdrc();
+        let udc = backend.list_udcs().unwrap().remove(0);
+        let session = backend.open_session(&udc, UsbSpeed::High).unwrap();
+
+        controller.hold_next_ep0();
+        controller.release_ep0();
+        assert!(!controller.ep0_is_held());
+        assert!(!controller.ep0_in_flight());
+
+        controller.inject_ep0_out_data(vec![0xAB, 0xCD]);
+        controller
+            .inject_event(RawUsbEvent::Control(MockController::control_setup(
+                USB_DIR_OUT,
+                0x09,
+                0x0200,
+                0,
+                2,
+            )))
+            .unwrap();
+        let _ = session.fetch_event().unwrap();
+
+        let session_bg = Arc::clone(&session);
+        let reader = thread::spawn(move || session_bg.ep0_read(2));
+        while !controller.ep0_is_held() {
+            thread::yield_now();
+        }
+        assert!(controller.ep0_in_flight());
+
+        controller.release_ep0();
+        assert_eq!(reader.join().unwrap().unwrap(), vec![0xAB, 0xCD]);
+        assert!(!controller.ep0_is_held());
+        assert!(!controller.ep0_in_flight());
     }
 
     #[test]

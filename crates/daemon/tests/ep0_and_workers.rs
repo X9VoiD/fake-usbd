@@ -54,6 +54,10 @@ async fn setup_configured_device(h: &TestHarness, policy: DisconnectPolicy) -> c
             event: BusEvent::SetConfiguration { value: 1 }
         }
     ));
+    wait_until("SET_CONFIGURATION(1) EP0 status stage complete", || {
+        h.mock.ep0_pending() == (false, false) && !h.mock.ep0_in_flight()
+    })
+    .await;
     ws
 }
 
@@ -231,9 +235,15 @@ async fn ep0_back_to_back_deferred_control_and_stale_reset_discard() {
         w_length: 2,
     };
     h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until("SET_REPORT ep0_read held in flight", || {
+        h.mock.ep0_is_held()
+    })
+    .await;
     h.mock.inject_event(RawUsbEvent::Control(get_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until("GET_REPORT fetched by event_reader", || {
+        h.mock.ep0_pending() == (true, false)
+    })
+    .await;
     h.mock.release_ep0();
 
     // BufferWritten emitted for SET_REPORT, then GET_REPORT sees updated [0x77, 0x88].
@@ -255,7 +265,10 @@ async fn ep0_back_to_back_deferred_control_and_stale_reset_discard() {
     h.mock.hold_next_ep0();
     h.mock.inject_ep0_out_data(vec![0x99]);
     h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until("stale SET_REPORT ep0_read held in flight", || {
+        h.mock.ep0_is_held()
+    })
+    .await;
     h.mock.inject_event(RawUsbEvent::Reset).unwrap();
     assert!(matches!(
         recv_json(&mut ws).await,
@@ -265,7 +278,7 @@ async fn ep0_back_to_back_deferred_control_and_stale_reset_discard() {
     ));
     // Releasing stale ep0_read simulates musb_read_setup() status=0 giveback.
     h.mock.release_ep0();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until("stale ep0_read completed", || !h.mock.ep0_in_flight()).await;
 
     // Ensure no BufferWritten followed Reset.
     let next = tokio::time::timeout(Duration::from_millis(80), ws.next()).await;
@@ -310,7 +323,7 @@ async fn ep0_pre_queue_einval_stalls_and_cleanup_stall_does_not_loop() {
         w_length: 2,
     };
     h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until("ep0_read held before Reset", || h.mock.ep0_is_held()).await;
     h.mock.inject_event(RawUsbEvent::Reset).unwrap();
     assert!(matches!(
         recv_json(&mut ws).await,
@@ -359,7 +372,10 @@ async fn halt_wedge_drain_eagain_restore_and_clear_feature_parks_non_halted() {
         )
         .await;
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_until("EP 0x82 write held in flight", || {
+        h.mock.ep_flags(EpHandle(2)).is_some_and(|f| f.1)
+    })
+    .await;
 
     // Inject EAGAIN on ep_set_wedge first: worker must restore halted = false (was_halted).
     h.mock.inject_ep_control_error(
@@ -566,10 +582,13 @@ async fn set_interface_restore_failure_disables_all_remaining_endpoints() {
 async fn dstate_ep0_teardown_leak_aborts_reconfigure_without_opening_second_session() {
     use fake_usbd::backend::{EpInfo, GadgetSession, UsbBackend};
     use fake_usbd_protocol::{UdcEntry, UsbSpeed};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
 
     struct StuckEp0Session {
         inner: Arc<dyn GadgetSession>,
+        arm_stick: Arc<AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
         release: Arc<(Mutex<bool>, Condvar)>,
     }
 
@@ -589,7 +608,11 @@ async fn dstate_ep0_teardown_leak_aborts_reconfigure_without_opening_second_sess
         fn ep0_write(&self, data: &[u8], zero: bool) -> Result<usize, BackendError> {
             self.inner.ep0_write(data, zero)
         }
-        fn ep0_read(&self, _max_len: usize) -> Result<Vec<u8>, BackendError> {
+        fn ep0_read(&self, max_len: usize) -> Result<Vec<u8>, BackendError> {
+            if !self.arm_stick.swap(false, Ordering::AcqRel) {
+                return self.inner.ep0_read(max_len);
+            }
+            self.entered.notify_one();
             let mut done = self.release.0.lock().unwrap();
             while !*done {
                 done = self.release.1.wait(done).unwrap();
@@ -638,6 +661,8 @@ async fn dstate_ep0_teardown_leak_aborts_reconfigure_without_opening_second_sess
 
     struct StuckBackend {
         inner: fake_usbd::backend::mock::MockBackend,
+        arm_stick: Arc<AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
         release: Arc<(Mutex<bool>, Condvar)>,
     }
 
@@ -653,20 +678,27 @@ async fn dstate_ep0_teardown_leak_aborts_reconfigure_without_opening_second_sess
             let s = self.inner.open_session(udc, speed)?;
             Ok(Arc::new(StuckEp0Session {
                 inner: s,
+                arm_stick: Arc::clone(&self.arm_stick),
+                entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),
             }))
         }
     }
 
     let (mock_backend, mock) = fake_usbd::backend::mock::MockBackend::with_musb_hdrc();
+    let arm_stick = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let backend = Arc::new(StuckBackend {
         inner: mock_backend,
+        arm_stick: Arc::clone(&arm_stick),
+        entered: Arc::clone(&entered),
         release: Arc::clone(&release),
     });
     let h = TestHarness::start_with_backend(backend, mock, None).await;
     let mut ws = setup_configured_device(&h, DisconnectPolicy::Detach).await;
 
+    arm_stick.store(true, Ordering::Release);
     let set_buf = SetupPacket {
         bm_request_type: 0x21,
         b_request: 0x09,
@@ -675,7 +707,9 @@ async fn dstate_ep0_teardown_leak_aborts_reconfigure_without_opening_second_sess
         w_length: 2,
     };
     h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("timed out waiting for stuck ep0_read to start");
 
     // Reconfigure with attach=true must abort after D-state leak and stay in Configured.
     send_json(
@@ -1075,7 +1109,7 @@ async fn ep0_worker_teardown_runs_250ms_grace_window_and_reports_leak() {
         w_length: 2,
     };
     h.mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until("ep0_read held before Detach", || h.mock.ep0_is_held()).await;
     h.mock.take_calls();
 
     let start = tokio::time::Instant::now();

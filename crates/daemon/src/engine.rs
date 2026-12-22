@@ -933,12 +933,12 @@ impl Engine {
                 let policy = self.disconnect_policy_for_disconnect();
                 match policy {
                     DisconnectPolicy::KeepAttached => {
-                        drop(ctrl.permit);
                         if let Some(session) = self.active_session.as_ref() {
                             for worker in session.workers.values() {
                                 worker.set_client_detached(true);
                             }
                         }
+                        drop(ctrl.permit);
                         if self.pending_forward.is_some() {
                             self.apply_pending_forward_fallback();
                         }
@@ -4155,5 +4155,296 @@ async fn wait_lifecycle_op(slot: &mut Option<LifecycleOp>) -> LifecycleReady {
             let res = reply_rx.await.unwrap_or(Err(BackendError::Failed));
             LifecycleReady::SessionOpened(res)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fake_usbd_protocol::{ControlAction, ControlRule, HexBytes, SetupMatcher};
+
+    use super::*;
+    use crate::backend::mock::MockBackend;
+
+    fn buffer_round_trip_profile() -> DeviceProfile {
+        let mut profile = empty_placeholder_profile();
+        profile.name = "deferred-control-unit".to_owned();
+        profile.allow_nonstandard = true;
+        profile.initial_buffers = BTreeMap::from([("ctrl_buf".to_owned(), HexBytes(vec![0xAA, 0xBB]))]);
+        profile.control_rules = vec![
+            ControlRule {
+                name: Some("set_ctrl_buf".to_owned()),
+                matcher: SetupMatcher {
+                    bm_request_type: Some(0x21),
+                    bm_request_type_mask: None,
+                    b_request: Some(0x09),
+                    w_value: Some(0x0200),
+                    w_value_mask: None,
+                    w_index: Some(0),
+                    w_index_mask: None,
+                    w_length_min: None,
+                    w_length_max: None,
+                },
+                action: ControlAction::Buffer {
+                    buffer_id: "ctrl_buf".to_owned(),
+                    notify_on_write: true,
+                },
+            },
+            ControlRule {
+                name: Some("get_ctrl_buf".to_owned()),
+                matcher: SetupMatcher {
+                    bm_request_type: Some(0xA1),
+                    bm_request_type_mask: None,
+                    b_request: Some(0x01),
+                    w_value: Some(0x0100),
+                    w_value_mask: None,
+                    w_index: Some(0),
+                    w_index_mask: None,
+                    w_length_min: None,
+                    w_length_max: None,
+                },
+                action: ControlAction::Buffer {
+                    buffer_id: "ctrl_buf".to_owned(),
+                    notify_on_write: false,
+                },
+            },
+        ];
+        profile
+    }
+
+    #[tokio::test]
+    async fn deferred_control_queues_while_in_flight_and_dispatches_after_commit() {
+        let (mock_backend, mock) = MockBackend::with_musb_hdrc();
+        let udc = mock_backend.list_udcs().unwrap().remove(0);
+        let session = mock_backend.open_session(&udc, UsbSpeed::High).unwrap();
+        let eps_info = session.eps_info().unwrap();
+
+        let profile = buffer_round_trip_profile();
+        let compiled = profile.validate_and_compile().unwrap().descriptors;
+        let router = RouterState::new(&profile);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+        let (_urgent_tx, urgent_rx) = mpsc::channel(URGENT_CHANNEL_CAP);
+        let (status_tx, _status_rx) = watch::channel(fake_usbd_protocol::DaemonStatus::default());
+        let (lane1_tx, mut lane1_rx) = mpsc::channel(LANE1_CHANNEL_CAP);
+        let controller_sem = Arc::new(Semaphore::new(1));
+        let permit = controller_sem.try_acquire_owned().unwrap();
+        // Use a dedicated noop EventReader so no background thread consumes mock events.
+        let noop_event_session = Arc::new(NoopEventSession::default());
+        let (event_reader, event_rx) = EventReader::spawn(Arc::clone(&noop_event_session) as Arc<dyn GadgetSession>);
+        let (ep0_worker, ep0_done_rx) = Ep0Worker::spawn(Arc::clone(&session));
+        let (in_done_tx, in_done_rx) = mpsc::channel(IN_DONE_CHANNEL_CAP);
+        let out_registry = OutRegistry::new();
+        let tap = TapHub::new();
+
+        let mut engine = Engine {
+            backend: Arc::new(mock_backend),
+            default_udc_driver: None,
+            default_udc_device: None,
+            cmd_rx,
+            urgent_rx,
+            status_tx,
+            out_registry: out_registry.clone(),
+            tap: tap.clone(),
+            state: EngineState {
+                device_state: DeviceState::Attached,
+                loaded_profile: Some(LoadedProfile { profile, compiled }),
+                router,
+                status_error: None,
+            },
+            active_session: Some(ActiveSession {
+                session: Arc::clone(&session),
+                eps_info,
+                event_reader,
+                event_rx,
+                ep0_worker,
+                ep0_done_rx,
+                in_done_tx,
+                in_done_rx,
+                workers: BTreeMap::new(),
+            }),
+            lifecycle_op: None,
+            session_op: None,
+            active_controller: Some(ControllerSlot {
+                id: 1,
+                lane1_tx: Some(lane1_tx),
+                permit,
+            }),
+            disconnected_holding_permit: None,
+            pending_disconnect_detach: false,
+            pending_shutdown: None,
+            ep0_state: Ep0State::Idle,
+            setup_gen: 0,
+            next_ep0_tx_id: 1,
+            active_ep0_trace: None,
+            next_ep0_req_id: 1,
+            pending_forward: None,
+            pending_ep0_commit: None,
+            deferred_control: None,
+            deferred_control_deadline: None,
+            global_in_items: 0,
+            ep_in_items: BTreeMap::new(),
+            ep_in_bytes: BTreeMap::new(),
+        };
+
+        let set_buf = SetupPacket {
+            bm_request_type: 0x21,
+            b_request: 0x09,
+            w_value: 0x0200,
+            w_index: 0,
+            w_length: 2,
+        };
+        let get_buf = SetupPacket {
+            bm_request_type: 0xA1,
+            b_request: 0x01,
+            w_value: 0x0100,
+            w_index: 0,
+            w_length: 2,
+        };
+
+        mock.hold_next_ep0();
+        mock.inject_ep0_out_data(vec![0x77, 0x88]);
+        mock.inject_event(RawUsbEvent::Control(set_buf)).unwrap();
+        let _ = session.fetch_event().unwrap();
+        engine.handle_control_event(set_buf);
+        let first_gen = match engine.ep0_state {
+            Ep0State::InFlight {
+                setup_gen,
+                stale: false,
+                is_cleanup: false,
+            } => setup_gen,
+            other => panic!("expected in-flight SET_REPORT, got {other:?}"),
+        };
+        while !mock.ep0_is_held() {
+            std::thread::yield_now();
+        }
+
+        // Second SETUP arriving while ep0_read is in flight must be deferred without overwriting commit state.
+        engine.handle_control_event(get_buf);
+        assert_eq!(engine.deferred_control, Some(get_buf));
+        assert!(engine.deferred_control_deadline.is_some());
+        assert_eq!(
+            engine.ep0_state,
+            Ep0State::InFlight {
+                setup_gen: first_gen,
+                stale: false,
+                is_cleanup: false,
+            }
+        );
+
+        // Release SET_REPORT, stage GET_REPORT pending state, and complete the first op.
+        mock.release_ep0();
+        let first_done = engine
+            .active_session
+            .as_mut()
+            .unwrap()
+            .ep0_done_rx
+            .recv()
+            .await
+            .unwrap();
+        mock.inject_event(RawUsbEvent::Control(get_buf)).unwrap();
+        let _ = session.fetch_event().unwrap();
+        engine.handle_ep0_done(first_done);
+
+        assert!(engine.deferred_control.is_none());
+        assert!(engine.deferred_control_deadline.is_none());
+        assert!(matches!(
+            lane1_rx.try_recv(),
+            Ok(Lane1Item::Json(ServerMessage::UsbEvent {
+                event: BusEvent::BufferWritten { buffer_id, .. }
+            })) if buffer_id == "ctrl_buf"
+        ));
+
+        let second_done = engine
+            .active_session
+            .as_mut()
+            .unwrap()
+            .ep0_done_rx
+            .recv()
+            .await
+            .unwrap();
+        assert!(matches!(second_done.result, Ep0Result::Written(2)));
+        assert_eq!(mock.captured_ep0_writes(), vec![(vec![0x77, 0x88], false)]);
+
+        let ActiveSession {
+            event_reader,
+            event_rx,
+            ep0_worker,
+            ep0_done_rx,
+            ..
+        } = engine.active_session.take().unwrap();
+        drop(event_rx);
+        drop(ep0_done_rx);
+        assert!(event_reader.stop_and_join(&*noop_event_session));
+        assert!(ep0_worker.stop_and_join(&*session));
+    }
+
+    #[derive(Default)]
+    struct NoopEventSession {
+        interrupted: std::sync::Mutex<bool>,
+        cond: std::sync::Condvar,
+    }
+
+    impl GadgetSession for NoopEventSession {
+        fn eps_info(&self) -> Result<Vec<EpInfo>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn configure(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn vbus_draw(&self, _units_2ma: u8) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn fetch_event(&self) -> Result<RawUsbEvent, BackendError> {
+            let mut flag = self.interrupted.lock().unwrap();
+            while !*flag {
+                flag = self.cond.wait(flag).unwrap();
+            }
+            *flag = false;
+            Err(BackendError::Interrupted)
+        }
+        fn ep0_write(&self, _data: &[u8], _zero: bool) -> Result<usize, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep0_read(&self, _max_len: usize) -> Result<Vec<u8>, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep0_stall(&self) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_enable(&self, _desc_9b: &[u8; 9]) -> Result<crate::backend::EpHandle, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_disable(&self, _handle: crate::backend::EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_read(
+            &self,
+            _handle: crate::backend::EpHandle,
+            _max_len: usize,
+        ) -> Result<Vec<u8>, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_write(
+            &self,
+            _handle: crate::backend::EpHandle,
+            _data: &[u8],
+            _zero: bool,
+        ) -> Result<usize, BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_set_halt(&self, _handle: crate::backend::EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_clear_halt(&self, _handle: crate::backend::EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn ep_set_wedge(&self, _handle: crate::backend::EpHandle) -> Result<(), BackendError> {
+            Err(BackendError::Unsupported)
+        }
+        fn interrupt_waiters(&self) {
+            *self.interrupted.lock().unwrap() = true;
+            self.cond.notify_all();
+        }
+        fn interrupt_ep(&self, _handle: crate::backend::EpHandle) {}
+        fn interrupt_ep0(&self) {}
     }
 }
