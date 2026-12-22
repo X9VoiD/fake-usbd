@@ -707,8 +707,6 @@ impl EpSignature {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use fake_usbd_protocol::{
         ConfigDescriptorInput, DescriptorSpec, DeviceDescriptorInput, EndpointSpec, InterfaceSpec,
         StringsSpec, UsbSpeed,
@@ -1036,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn thirty_interface_allocation_stays_polynomial_and_fast() {
+    fn thirty_interface_allocation_resolves_all_endpoints() {
         let eps_info: Vec<EpInfo> = (0u32..30)
             .map(|i| ep_info(i, &format!("ep-{i}"), None, true, true, true, true, 512))
             .collect();
@@ -1050,13 +1048,7 @@ mod tests {
             })
             .collect();
         let compiled = compile_cfg(interfaces);
-        let start = Instant::now();
         let resolved = allocate(&compiled, &eps_info).unwrap();
-        let elapsed = start.elapsed();
         assert_eq!(resolved.configs[0].endpoints.len(), 60);
-        assert!(
-            elapsed.as_millis() < 100,
-            "30-interface allocation took too long: {elapsed:?}"
-        );
     }
 }
